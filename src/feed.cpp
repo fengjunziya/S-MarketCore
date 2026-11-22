@@ -92,7 +92,7 @@ public:
         std::cerr << "session=" << session << " subscribe-sent product=" << config.product << '\n';
 
         arm_timeout(20s, "subscription confirmation or snapshot timed out");
-        Subscription subscription(config.product, session, sink);
+        Subscription subscription(config.product, session, sink, config.increments);
         beast::flat_buffer buffer;
         std::uint64_t index = 0;
         while (!config.update_limit || update_count < config.update_limit) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "depth.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -13,6 +15,7 @@ struct FeedConfig {
     std::string port = "443";
     std::string ca_file;
     std::uint64_t update_limit = 0; // Zero means run until interrupted.
+    std::optional<ProductIncrements> increments; // Enable typed depth at the protocol boundary.
 };
 
 enum class MessageType { snapshot, update };
@@ -23,6 +26,7 @@ struct MarketMessage {
     std::uint64_t receive_index;
     std::int64_t received_us; // Local UTC Unix time at completion of the read.
     std::string raw;
+    std::optional<NormalizedDepth> depth;
 };
 
 struct FeedSink {
@@ -31,5 +35,6 @@ struct FeedSink {
 };
 
 void run_feed(const FeedConfig& config, const FeedSink& sink);
+std::string normalized_json(const MarketMessage& message);
 
 } // namespace marketcore

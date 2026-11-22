@@ -163,6 +163,34 @@ class FeedTest(unittest.TestCase):
         self.assertTrue(rows[1].startswith("session=2 rx=2 type=snapshot"))
         self.assertTrue(rows[2].startswith("session=2 rx=3 type=l2update"))
 
+    def test_normalized_batch_is_atomic_and_recovers(self):
+        def scenario(ws, n):
+            ws.send(confirmation())
+            ws.send(json.dumps({"type": "snapshot", "product_id": "BTC-USD",
+                                "bids": [[f"{n}00.05", "1.2500"]], "asks": []}))
+            changes = [["buy", "200.05", "0.25"], ["sell", "201.10", "0"]]
+            if n == 1:
+                changes[1][1] = "201.11"  # Off the configured 0.05 grid.
+            ws.send(json.dumps({"type": "l2update", "product_id": "BTC-USD",
+                                "time": "1970-01-01T00:00:01.123456789Z", "changes": changes}))
+
+        result, attempts = self.exchange(scenario, "--updates", "1", "--normalized",
+                                         "--increments", "0.05", "0.25")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(attempts, 2)
+        self.assertIn("changes[1]", result.stderr)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([(r["session"], r["type"]) for r in rows],
+                         [(1, "snapshot"), (2, "snapshot"), (2, "update")])
+        self.assertEqual(rows[1]["levels"], [{"side": "bid", "price_ticks": 4001, "quantity_units": 5}])
+        self.assertEqual(rows[2]["levels"], [{"side": "bid", "price_ticks": 4001, "quantity_units": 1},
+                                             {"side": "ask", "price_ticks": 4022, "quantity_units": 0}])
+        self.assertIsNone(rows[1]["exchange_time_ns"])
+        self.assertIsNone(rows[2]["exchange_sequence"])
+        self.assertEqual(rows[2]["exchange_time_ns"], 1123456789)
+        self.assertEqual(rows[2]["receive_index"], 3)
+        self.assertGreater(rows[2]["received_us"], 0)
+
     def test_heartbeat_timeout_and_quiet_market(self):
         def scenario(ws, n):
             ws.send(confirmation())

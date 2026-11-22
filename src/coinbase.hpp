@@ -2,7 +2,10 @@
 
 #include "feed.hpp"
 
+#include <boost/json/fwd.hpp>
+
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace marketcore {
@@ -13,12 +16,16 @@ public:
 };
 
 std::string subscribe_request(const std::string& product);
+std::optional<ProductIncrements> coinbase_increments(std::string_view product);
+NormalizedDepth normalize_depth(const boost::json::object& object, MessageType type,
+                                const std::string& product, const ProductIncrements& increments);
 
 // One instance per WebSocket connection. All callbacks are synchronous and ordered.
 class Subscription {
 public:
-    Subscription(const std::string& product, std::uint64_t session, const FeedSink& sink)
-        : product_(product), session_(session), sink_(sink) {}
+    Subscription(const std::string& product, std::uint64_t session, const FeedSink& sink,
+                 std::optional<ProductIncrements> increments = std::nullopt)
+        : product_(product), session_(session), sink_(sink), increments_(std::move(increments)) {}
 
     enum class Control { none, confirmed, heartbeat };
     Control receive(std::string raw, std::uint64_t index, std::int64_t received_us);
@@ -28,6 +35,7 @@ private:
     const std::string& product_;
     std::uint64_t session_;
     const FeedSink& sink_;
+    std::optional<ProductIncrements> increments_;
     bool confirmed_ = false;
     bool snapshot_seen_ = false;
     std::vector<MarketMessage> pending_;

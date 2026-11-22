@@ -78,16 +78,18 @@ Subscription::Control Subscription::receive(std::string raw, std::uint64_t index
     if (type == "heartbeat") return Control::heartbeat;
 
     const bool snapshot = type == "snapshot";
-    if (snapshot) {
+    if (!snapshot && !snapshot_seen_) throw std::runtime_error("l2update arrived before the session snapshot");
+    MarketMessage message{snapshot ? MessageType::snapshot : MessageType::update,
+                          session_, index, received_us, std::move(raw), std::nullopt};
+    if (increments_) {
+        message.depth = normalize_depth(object, message.type, product_, *increments_);
+    } else if (snapshot) {
         required(object, "bids").as_array();
         required(object, "asks").as_array();
-        snapshot_seen_ = true;
     } else {
-        if (!snapshot_seen_) throw std::runtime_error("l2update arrived before the session snapshot");
         required(object, "changes").as_array();
     }
-    MarketMessage message{snapshot ? MessageType::snapshot : MessageType::update,
-                          session_, index, received_us, std::move(raw)};
+    if (snapshot) snapshot_seen_ = true;
     if (confirmed_) {
         sink_.on_message(message);
     } else {
