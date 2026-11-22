@@ -267,6 +267,55 @@ class FeedTest(unittest.TestCase):
                     self.assertEqual(v["price_ticks"] * Decimal(row["price_increment"]), Decimal(v["price"]))
                     self.assertEqual(v["quantity_units"] * Decimal(row["quantity_increment"]), Decimal(v["quantity"]))
 
+    def test_features_follow_committed_quotes_and_session_lifetime(self):
+        def scenario(ws, n):
+            def send(kind, **fields):
+                ws.send(json.dumps({"type": kind, "product_id": "BTC-USD", **fields}))
+
+            ws.send(confirmation())
+            if n == 1:
+                send("snapshot", bids=[["99.99", "120"], ["99.98", "200"]], asks=[["100.01", "80"]])
+                send("heartbeat")
+                send("l2update", changes=[["buy", "99.99", "1"], ["buy", "99.99", "60"]],
+                     time="1970-01-01T00:00:01.123456789Z", sequence=43)
+                send("l2update", changes=[["buy", "99.99", "0"]])
+                send("l2update", changes=[["sell", "100.01", "0"]])
+                ws.close(1012, "test reconnect")
+            else:
+                send("snapshot", bids=[["10.00", "4"]], asks=[["10.05", "4"]])
+                send("l2update", changes=[["buy", "10.06", "9"], ["sell", "10.05", "0"], ["sell", "10.07", "3"]])
+
+        result, attempts = self.exchange(scenario, "--features", "--updates", "4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(attempts, 2)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([(r["session"], r["type"]) for r in rows],
+                         [(1, "snapshot"), (1, "update"), (1, "update"), (1, "update"), (1, "session_end"),
+                          (2, "snapshot"), (2, "update"), (2, "session_end")])
+        self.assertEqual((rows[1]["receive_index"], rows[1]["exchange_time_ns"], rows[1]["exchange_sequence"]),
+                         (4, 1123456789, 43))
+        for index, bid, bid_qty, ask, ask_qty in [
+            (0, "99.99", 120, "100.01", 80), (1, "99.99", 60, "100.01", 80),
+            (2, "99.98", 200, "100.01", 80), (5, "10.00", 4, "10.05", 4), (6, "10.06", 9, "10.07", 3)
+        ]:
+            row = rows[index]
+            self.assertTrue(row["available"])
+            self.assertIsNone(row["unavailable_reason"])
+            self.assertEqual((row["state"], row["product"]), ("live", "BTC-USD"))
+            self.assertEqual((row["best_bid"]["price"], Decimal(row["best_bid"]["quantity"])), (bid, bid_qty))
+            self.assertEqual((row["best_ask"]["price"], Decimal(row["best_ask"]["quantity"])), (ask, ask_qty))
+            self.assertEqual(Decimal(row["spread"]), Decimal(ask) - Decimal(bid))
+            self.assertEqual(Decimal(row["mid_price"]), (Decimal(bid) + Decimal(ask)) / 2)
+            self.assertAlmostEqual(row["imbalance"], float(Decimal(bid_qty - ask_qty) / (bid_qty + ask_qty)), places=15)
+        self.assertEqual(rows[3]["best_bid"]["price"], "99.98")
+        self.assertIsNone(rows[3]["best_ask"])
+        for index, state, reason in [(3, "live", "missing_ask"), (4, "stale", "stale_book"), (7, "stale", "stale_book")]:
+            row = rows[index]
+            self.assertEqual((row["state"], row["available"], row["unavailable_reason"]), (state, False, reason))
+            self.assertTrue(all(row[key] is None for key in ("spread", "mid_price", "imbalance")))
+        self.assertIn("test reconnect", rows[4]["reason"])
+        self.assertEqual(rows[7]["reason"], "requested updates received")
+
     def test_certificate_host_mismatch(self):
         result, attempts = self.exchange(lambda ws, n: None, "--updates", "1", host="localhost")
         self.assertNotEqual(result.returncode, 0)

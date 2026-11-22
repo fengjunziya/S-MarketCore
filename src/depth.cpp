@@ -12,6 +12,15 @@ namespace {
 using Wide = boost::multiprecision::checked_uint128_t;
 constexpr auto max_units = std::numeric_limits<std::int64_t>::max();
 
+std::string decimal_text(const Wide& scaled, unsigned places) {
+    auto digits = scaled.str();
+    if (places > 0) {
+        if (digits.size() <= places) digits.insert(0, places + 1 - digits.size(), '0');
+        digits.insert(digits.size() - places, 1, '.');
+    }
+    return digits;
+}
+
 struct DecimalParts {
     std::string_view whole;
     std::string_view fraction;
@@ -151,11 +160,15 @@ std::int64_t DecimalIncrement::units(std::string_view amount) const {
 
 std::string DecimalIncrement::amount(std::int64_t units) const {
     if (units < 0) throw std::invalid_argument("amount requires nonnegative units");
-    const Wide scaled = Wide{units} * coefficient_;
-    auto digits = scaled.str();
-    if (places_ > 0) {
-        if (digits.size() <= places_) digits.insert(0, places_ + 1 - digits.size(), '0');
-        digits.insert(digits.size() - places_, 1, '.');
+    return decimal_text(Wide{units} * coefficient_, places_);
+}
+
+std::string DecimalIncrement::amount_from_half_units(std::uint64_t half_units) const {
+    const Wide scaled_twice = Wide{half_units} * coefficient_;
+    auto digits = decimal_text(scaled_twice / 2, places_);
+    if (scaled_twice % 2 != 0) {
+        if (places_ == 0) digits.push_back('.');
+        digits.push_back('5');
     }
     return digits;
 }

@@ -1,4 +1,4 @@
-# MarketCore · 行情接入、标准化与本地订单簿
+# MarketCore · 行情接入、标准化、本地订单簿与特征计算
 
 运行 **marketcore-feed** 会建立一条加密 WebSocket 连接，订阅 Coinbase Exchange 的一个现货品种。默认品种是 `BTC-USD`。每次连接先向下游交付一份快照，再按接收顺序交付盘口更新。命令行和其他 C++ 模块共用同一个回调接口。
 
@@ -118,6 +118,40 @@ $book.asks | Format-Table price, quantity
 
 输出同时保留整数 `price_ticks`、`quantity_units` 和便于阅读的十进制 `price`、`quantity`。十进制字符串按本品种步长精确还原。其他品种可以通过 `--increments PRICE_STEP QUANTITY_STEP` 指定与标准化模块一致的步长。
 
+## 模块 4 · 特征计算
+
+`--features` 在订单簿完成每条快照或整批更新后，输出一行 JSON。从仓库目录运行下面的 PowerShell 命令，可以看到三个指标如何随行情变化。
+
+```powershell
+.\build\Release\marketcore-feed.exe --features --updates 3 |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Format-Table type, state, receive_index, spread, mid_price, imbalance, unavailable_reason
+```
+
+`calculate_features(book)` 取当前盘口的 `top(1)`。返回的 `FeatureSnapshot` 保存这一事件的买一、卖一和事件位置，以及三个数值或一个不可用原因。每批只读两个价位，读取量与订单簿总档数无关。即使一批更新只改动较深的档位，仍会用新的接收位置输出本批结果。
+
+| 输出字段 | 计算方法 | 表示方式 |
+|---|---|---|
+| `spread` | 卖一价格 − 买一价格 | 报价币种的精确十进制字符串 |
+| `mid_price` | （买一价格 + 卖一价格）÷ 2 | 报价币种的精确十进制字符串，允许半个报价步长 |
+| `imbalance` | （买一挂量 − 卖一挂量）÷（买一挂量 + 卖一挂量） | 无量纲浮点数，范围 [−1, 1]。正数表示买一挂量较多 |
+
+以下例子取价格步长 0.01 美元。不平衡度在表中保留六位小数。
+
+| 连续事件 | 买一（美元 × 数量） | 卖一（美元 × 数量） | 价差 | 中间价 | 不平衡度 |
+|---|---|---|---:|---:|---:|
+| 初始快照 | 99.99 × 120 | 100.01 × 80 | 0.02 | 100.00 | +0.200000 |
+| 将买一数量设为 60 | 99.99 × 60 | 100.01 × 80 | 0.02 | 100.00 | −0.142857 |
+| 删除买一，原买二升为买一 | 99.98 × 200 | 100.01 × 80 | 0.03 | 99.995 | +0.428571 |
+
+### 精度和可用性
+
+- `FeatureValues` 用 `spread_ticks` 存价差的整步数，用 `mid_half_ticks` 存中间价的半步数。两个非负 64 位有符号价格之和能放进 64 位无符号整数。输出时复用产品价格步长做整数换算，所以价格步长为 0.05 时也能精确显示 100.05 和 100.10 的中间价 `100.075`。
+- 买卖挂量先用整数求差，再除以无符号整数总量得到 `double`。即使两个大挂量只差一个最小数量单位，求差时也能保留这一单位。订单簿会删除挂量为零的档位。
+- 每条数据带有 `product`、`session`、`receive_index`、本地接收时间、可选的交易所时间与序号。`best_bid` 和 `best_ask` 给出本次计算使用的报价和数量，便于用同一条输入复核结果。
+- 不能计算时，`available` 为 `false`，三个数值均为 `null`。`unavailable_reason` 区分 `waiting_for_snapshot`（等待快照）、`empty_book`（空盘）、`missing_bid` 或 `missing_ask`（缺少一侧）以及 `stale_book`（会话结束）。会话结束记录的 `reason` 另行说明网络中断、主动结束等原因。
+- 本模块将完成整批更新后买一高于卖一的盘口标为 `crossed_book`，并保留两侧报价供检查。后续批次恢复正常时自动恢复指标。买卖同价时仍是有效双边报价，价差为零。
+
 ## 构建与复验
 
 构建需要 C++20 编译器、CMake 3.20 及以上、Boost 1.81 及以上头文件和 OpenSSL 3 开发包。Boost.JSON 的实现编译进一个源文件。非标准依赖位置可分别通过 `-DBoost_ROOT=...` 和 `-DOPENSSL_ROOT_DIR=...` 告知 CMake。使用动态 OpenSSL 时，运行环境须能找到其 SSL 和 Crypto 动态库。本机已将这两个 DLL 放在可执行文件旁。
@@ -137,6 +171,8 @@ cmake --build build --config Release
 CTest 离线验证数值边界、非十进制幂的步长、买卖方向、批内重复价位、可选元数据和 UTC 时间边界。集成测试使用 Python 的 `websockets`（14 及以上）和 `cryptography`，在回环地址启动 TLS WebSocket 服务。测试证书和私钥位于忽略版本控制的 `build/test-tls`。除连接和心跳用例外，测试还会发来一批前一档合法、后一档价格步长错误的更新，核对回调输出和新会话恢复结果。
 
 订单簿的离线测试覆盖快照替换、最优档删除、第十一档补位、空盘、迟到消息和非法批次。端到端测试另用 Python 字典维护参考盘口，逐批核对 C++ 输出的总档数、排序和数量，并验证断线时清空和重连后的新快照。
+
+特征测试覆盖半步中间价、极大整数、挂量仅相差一个单位、单边及交叉盘口。TLS 测试用 Python 的 `Decimal` 根据预期买一和卖一独立复算三个指标，并验证批内多次修改只发布一次、会话结束清空指标和重连后重新计算。
 
 ```powershell
 python tests/test_feed.py .\build\Release\marketcore-feed.exe -v

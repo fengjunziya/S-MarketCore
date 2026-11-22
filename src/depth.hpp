@@ -14,6 +14,7 @@ public:
     explicit DecimalIncrement(std::string_view step);
     std::int64_t units(std::string_view amount) const;
     std::string amount(std::int64_t units) const;
+    std::string amount_from_half_units(std::uint64_t half_units) const;
     bool operator==(const DecimalIncrement& other) const {
         return places_ == other.places_ && coefficient_ == other.coefficient_;
     }

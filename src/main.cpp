@@ -1,5 +1,5 @@
 #include "coinbase.hpp"
-#include "order_book.hpp"
+#include "features.hpp"
 
 #include <charconv>
 #include <iostream>
@@ -7,7 +7,22 @@
 #include <system_error>
 
 namespace {
-enum class OutputMode { summary, raw, normalized, book };
+enum class OutputMode { summary, raw, normalized, book, features };
+
+std::optional<OutputMode> output_mode(std::string_view option) {
+    if (option == "--raw") return OutputMode::raw;
+    if (option == "--normalized") return OutputMode::normalized;
+    if (option == "--book") return OutputMode::book;
+    if (option == "--features") return OutputMode::features;
+    return std::nullopt;
+}
+
+std::string render_book(OutputMode mode, const marketcore::OrderBook& book, std::string_view end_reason = {}) {
+    if (mode == OutputMode::features) {
+        return marketcore::features_json(marketcore::calculate_features(book), end_reason);
+    }
+    return marketcore::book_json(book.top(), end_reason);
+}
 
 std::uint64_t positive_number(std::string_view text, std::string_view option) {
     std::uint64_t value = 0;
@@ -27,23 +42,21 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string_view option = argv[i];
             if (option == "--help") {
-                std::cout << "marketcore-feed [--product BTC-USD] [--updates N] [--raw | --normalized | --book]\n"
+                std::cout << "marketcore-feed [--product BTC-USD] [--updates N] [--raw | --normalized | --book | --features]\n"
                              "                [--increments PRICE_STEP QUANTITY_STEP]\n"
                              "                [--host HOST] [--port PORT] [--ca-file PEM]\n"
                              "Defaults to a continuous verified WSS connection. Ctrl+C stops it.\n"
                              "--raw writes original exchange JSON. --normalized writes typed depth as JSON.\n"
                              "--book writes the top ten bids and asks per batch and a stale record on session end.\n"
+                             "--features writes the spread, mid-price and best-level size imbalance per batch.\n"
                              "Built-in increments cover BTC-USD and ETH-USD. Diagnostics use stderr.\n";
                 return 0;
             }
-            if (option == "--raw" || option == "--normalized" || option == "--book") {
-                auto requested = OutputMode::raw;
-                if (option == "--normalized") requested = OutputMode::normalized;
-                if (option == "--book") requested = OutputMode::book;
-                if (mode != OutputMode::summary && mode != requested) {
-                    throw std::invalid_argument("choose one of --raw, --normalized and --book");
+            if (const auto requested = output_mode(option)) {
+                if (mode != OutputMode::summary && mode != *requested) {
+                    throw std::invalid_argument("choose one of --raw, --normalized, --book and --features");
                 }
-                mode = requested;
+                mode = *requested;
                 continue;
             }
             if (option == "--increments") {
@@ -67,17 +80,18 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--raw cannot be combined with --increments");
         }
         if (mode != OutputMode::raw && !config.increments) config.increments = marketcore::coinbase_increments(config.product);
-        if ((mode == OutputMode::normalized || mode == OutputMode::book) && !config.increments) {
+        const bool uses_book = mode == OutputMode::book || mode == OutputMode::features;
+        if ((mode == OutputMode::normalized || uses_book) && !config.increments) {
             throw std::invalid_argument("specify --increments PRICE_STEP QUANTITY_STEP for " + config.product);
         }
         std::optional<marketcore::OrderBook> book;
-        if (mode == OutputMode::book) book.emplace(config.product, *config.increments);
+        if (uses_book) book.emplace(config.product, *config.increments);
 
         const marketcore::FeedSink sink{
             [&](const marketcore::MarketMessage& message) {
                 if (book) {
                     if (!book->apply(message)) return;
-                    std::cout << marketcore::book_json(book->top()) << '\n';
+                    std::cout << render_book(mode, *book) << '\n';
                 } else if (mode == OutputMode::raw) {
                     std::cout << message.raw << '\n';
                 } else if (mode == OutputMode::normalized) {
@@ -95,7 +109,7 @@ int main(int argc, char** argv) {
             },
             [&](std::uint64_t session, std::string_view reason) {
                 if (book && book->end_session(session)) {
-                    std::cout << marketcore::book_json(book->top(), reason) << '\n' << std::flush;
+                    std::cout << render_book(mode, *book, reason) << '\n' << std::flush;
                     if (!std::cout) throw std::runtime_error("order book output failed");
                 }
                 std::cerr << "session=" << session << " ended | " << reason << '\n';

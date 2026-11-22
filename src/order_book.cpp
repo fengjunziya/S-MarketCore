@@ -1,13 +1,10 @@
 #include "order_book.hpp"
 
-#include <boost/json.hpp>
-
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
 
 namespace marketcore {
-namespace json = boost::json;
 
 OrderBook::OrderBook(std::string product, ProductIncrements increments)
     : product_(std::move(product)), increments_(std::move(increments)) {}
@@ -96,45 +93,6 @@ BookView OrderBook::top(std::size_t limit) const {
     append(view.bids, BookSide::bid, bids_.rbegin(), std::min(limit, bids_.size()));
     append(view.asks, BookSide::ask, asks_.begin(), std::min(limit, asks_.size()));
     return view;
-}
-
-std::string book_json(const BookView& view, std::string_view end_reason) {
-    json::object out;
-    switch (view.state) {
-        case BookState::waiting_for_snapshot: out["state"] = "waiting_for_snapshot"; break;
-        case BookState::live: out["state"] = "live"; break;
-        case BookState::stale: out["state"] = "stale"; break;
-    }
-    out["product"] = view.product;
-    out["session"] = view.session;
-    if (view.position) {
-        const auto& pos = *view.position;
-        out["type"] = pos.type == MessageType::snapshot ? "snapshot" : "update";
-        out["receive_index"] = pos.receive_index;
-        out["received_us"] = pos.received_us;
-        out["exchange_time_ns"] = pos.exchange_time_ns ? json::value(*pos.exchange_time_ns) : json::value(nullptr);
-        out["exchange_sequence"] = pos.exchange_sequence ? json::value(*pos.exchange_sequence) : json::value(nullptr);
-    } else {
-        out["type"] = view.state == BookState::stale ? "session_end" : "waiting";
-        if (!end_reason.empty()) out["reason"] = end_reason;
-    }
-    out["price_increment"] = view.increments.price.text();
-    out["quantity_increment"] = view.increments.quantity.text();
-    out["bid_count"] = view.bid_count;
-    out["ask_count"] = view.ask_count;
-    const auto quotes = [&](const auto& levels) {
-        json::array rows;
-        rows.reserve(levels.size());
-        for (const auto& level : levels) {
-            rows.push_back({{"price", view.increments.price.amount(level.price_ticks)},
-                            {"quantity", view.increments.quantity.amount(level.quantity_units)},
-                            {"price_ticks", level.price_ticks}, {"quantity_units", level.quantity_units}});
-        }
-        return rows;
-    };
-    out["bids"] = quotes(view.bids);
-    out["asks"] = quotes(view.asks);
-    return json::serialize(out);
 }
 
 } // namespace marketcore
