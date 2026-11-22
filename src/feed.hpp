@@ -1,0 +1,35 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+
+namespace marketcore {
+
+struct FeedConfig {
+    std::string product = "BTC-USD";
+    std::string host = "ws-feed.exchange.coinbase.com";
+    std::string port = "443";
+    std::string ca_file;
+    std::uint64_t update_limit = 0; // Zero means run until interrupted.
+};
+
+enum class MessageType { snapshot, update };
+
+struct MarketMessage {
+    MessageType type;
+    std::uint64_t session;
+    std::uint64_t receive_index;
+    std::int64_t received_us; // Local UTC Unix time at completion of the read.
+    std::string raw;
+};
+
+struct FeedSink {
+    std::function<void(const MarketMessage&)> on_message;
+    std::function<void(std::uint64_t, std::string_view)> on_session_end;
+};
+
+void run_feed(const FeedConfig& config, const FeedSink& sink);
+
+} // namespace marketcore

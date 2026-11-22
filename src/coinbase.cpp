@@ -1,0 +1,104 @@
+#include "coinbase.hpp"
+
+// Boost.JSON's implementation is compiled into this single translation unit.
+#include <boost/json/src.hpp>
+
+#include <utility>
+
+namespace marketcore {
+namespace json = boost::json;
+namespace {
+
+const json::value& required(const json::object& object, const char* field) {
+    if (const auto* value = object.if_contains(field)) return *value;
+    throw std::runtime_error(std::string("missing JSON field: ") + field);
+}
+
+bool has_product(const json::array& ids, const std::string& product) {
+    for (const auto& id : ids) {
+        if (id.as_string() == product) return true;
+    }
+    return false;
+}
+
+void verify_confirmation(const json::object& message, const std::string& product) {
+    bool depth = false, heartbeat = false;
+    for (const auto& channel : required(message, "channels").as_array()) {
+        const auto& object = channel.as_object();
+        const auto& name = required(object, "name").as_string();
+        if (name != "level2_batch" && name != "level2_50" && name != "heartbeat") continue;
+        if (!has_product(required(object, "product_ids").as_array(), product)) continue;
+        if (name == "heartbeat") heartbeat = true;
+        else depth = true;
+    }
+    if (!depth || !heartbeat) {
+        throw SubscriptionRejected("subscriptions did not confirm depth and heartbeat for " + product);
+    }
+}
+
+std::string server_error(const json::object& message) {
+    std::string detail = "Coinbase error";
+    for (const auto* key : {"message", "reason"}) {
+        if (const auto* value = message.if_contains(key); value && value->is_string()) {
+            detail += " | ";
+            detail += value->as_string().c_str();
+        }
+    }
+    return detail;
+}
+
+} // namespace
+
+std::string subscribe_request(const std::string& product) {
+    json::object message;
+    message["type"] = "subscribe";
+    message["product_ids"] = json::array{product};
+    message["channels"] = json::array{"level2_batch", "heartbeat"};
+    return json::serialize(message);
+}
+
+Subscription::Control Subscription::receive(std::string raw, std::uint64_t index, std::int64_t received_us) {
+    const auto document = json::parse(raw);
+    const auto& object = document.as_object();
+    const auto& type = required(object, "type").as_string();
+    if (type == "error") {
+        if (!confirmed_) throw SubscriptionRejected(server_error(object));
+        throw std::runtime_error(server_error(object));
+    }
+    if (type == "subscriptions") {
+        verify_confirmation(object, product_);
+        confirmed_ = true;
+        for (const auto& message : pending_) sink_.on_message(message);
+        pending_.clear();
+        pending_bytes_ = 0;
+        return Control::confirmed;
+    }
+    if (type != "heartbeat" && type != "snapshot" && type != "l2update") return Control::none;
+    if (required(object, "product_id").as_string() != product_) return Control::none;
+    if (type == "heartbeat") return Control::heartbeat;
+
+    const bool snapshot = type == "snapshot";
+    if (snapshot) {
+        required(object, "bids").as_array();
+        required(object, "asks").as_array();
+        snapshot_seen_ = true;
+    } else {
+        if (!snapshot_seen_) throw std::runtime_error("l2update arrived before the session snapshot");
+        required(object, "changes").as_array();
+    }
+    MarketMessage message{snapshot ? MessageType::snapshot : MessageType::update,
+                          session_, index, received_us, std::move(raw)};
+    if (confirmed_) {
+        sink_.on_message(message);
+    } else {
+        // The acknowledgement and the initial snapshot may arrive in either order.
+        if (pending_.size() >= 64 || message.raw.size() + pending_bytes_ > 32 * 1024 * 1024) {
+            throw std::runtime_error("subscription acknowledgement buffer exhausted");
+        }
+        pending_bytes_ += message.raw.size();
+        pending_.push_back(std::move(message));
+    }
+    return Control::none;
+}
+
+} // namespace marketcore
