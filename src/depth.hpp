@@ -13,6 +13,10 @@ class DecimalIncrement {
 public:
     explicit DecimalIncrement(std::string_view step);
     std::int64_t units(std::string_view amount) const;
+    std::string amount(std::int64_t units) const;
+    bool operator==(const DecimalIncrement& other) const {
+        return places_ == other.places_ && coefficient_ == other.coefficient_;
+    }
     const std::string& text() const { return text_; }
 
 private:
@@ -24,6 +28,7 @@ private:
 struct ProductIncrements {
     DecimalIncrement price;
     DecimalIncrement quantity;
+    bool operator==(const ProductIncrements&) const = default;
 };
 
 enum class BookSide { bid, ask };

@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -206,6 +207,65 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(attempts, 2)
         self.assertIn("heartbeat timed out", result.stderr)
         self.assertEqual(result.stdout.splitlines(), [snapshot(100), snapshot(200), update(200)])
+
+    def test_book_views_match_reference_across_reconnect(self):
+        initial = {"type": "snapshot", "product_id": "BTC-USD",
+                   "bids": [[str(p), "1"] for p in range(89, 101)],
+                   "asks": [[str(p), "2"] for p in range(212, 200, -1)]}
+        changed = {"type": "l2update", "product_id": "BTC-USD",
+                   "changes": [["buy", "100", "0"], ["sell", "201", "0"], ["buy", "99", "5"],
+                               ["buy", "99", "3.5"], ["sell", "999", "0"]]}
+        fresh = {"type": "snapshot", "product_id": "BTC-USD", "bids": [["80", "0.01"]], "asks": []}
+        moved = {"type": "l2update", "product_id": "BTC-USD",
+                 "changes": [["sell", "90", "0.25"], ["buy", "80", "0"]]}
+
+        def scenario(ws, n):
+            ws.send(confirmation())
+            if n == 1:
+                ws.send(json.dumps(initial))
+                ws.send('{"type":"heartbeat","product_id":"BTC-USD"}')
+                ws.send(json.dumps(changed))
+                # The bad final level must end this session without publishing any of the batch.
+                ws.send('{"type":"l2update","product_id":"BTC-USD","changes":[["buy","101","2"],["sell","202.001","1"]]}')
+            else:
+                ws.send(json.dumps(fresh))
+                ws.send(json.dumps(moved))
+
+        result, attempts = self.exchange(scenario, "--book", "--updates", "2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(attempts, 2)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([(r["session"], r["type"]) for r in rows],
+                         [(1, "snapshot"), (1, "update"), (1, "session_end"),
+                          (2, "snapshot"), (2, "update"), (2, "session_end")])
+        self.assertEqual(rows[1]["receive_index"], 4)
+        self.assertIn("changes[1]", rows[2]["reason"])
+        self.assertIn("requested updates received", rows[5]["reason"])
+        for ended in (rows[2], rows[5]):
+            self.assertEqual((ended["state"], ended["bid_count"], ended["ask_count"]), ("stale", 0, 0))
+            self.assertEqual([ended["bids"], ended["asks"]], [[], []])
+
+        bids, asks = {}, {}
+        for row, source in zip([rows[0], rows[1], rows[3], rows[4]], [initial, changed, fresh, moved]):
+            if source["type"] == "snapshot":
+                bids = {Decimal(p): Decimal(q) for p, q in source["bids"]}
+                asks = {Decimal(p): Decimal(q) for p, q in source["asks"]}
+            else:
+                for side, p, q in source["changes"]:
+                    levels = bids if side == "buy" else asks
+                    price, quantity = Decimal(p), Decimal(q)
+                    if quantity:
+                        levels[price] = quantity
+                    else:
+                        levels.pop(price, None)
+            self.assertEqual((row["state"], row["bid_count"], row["ask_count"]), ("live", len(bids), len(asks)))
+            for key, levels in [("bids", bids), ("asks", asks)]:
+                displayed = [(Decimal(v["price"]), Decimal(v["quantity"])) for v in row[key]]
+                expected = sorted(levels.items(), reverse=key == "bids")[:10]
+                self.assertEqual(displayed, expected)
+                for v in row[key]:
+                    self.assertEqual(v["price_ticks"] * Decimal(row["price_increment"]), Decimal(v["price"]))
+                    self.assertEqual(v["quantity_units"] * Decimal(row["quantity_increment"]), Decimal(v["quantity"]))
 
     def test_certificate_host_mismatch(self):
         result, attempts = self.exchange(lambda ws, n: None, "--updates", "1", host="localhost")

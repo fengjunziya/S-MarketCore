@@ -1,4 +1,4 @@
-# MarketCore · 行情接入与标准化
+# MarketCore · 行情接入、标准化与本地订单簿
 
 运行 **marketcore-feed** 会建立一条加密 WebSocket 连接，订阅 Coinbase Exchange 的一个现货品种。默认品种是 `BTC-USD`。每次连接先向下游交付一份快照，再按接收顺序交付盘口更新。命令行和其他 C++ 模块共用同一个回调接口。
 
@@ -86,6 +86,38 @@ Coinbase 的快照用 `bids`、`asks` 两个数组表示买卖盘，元素都是
 - **两个时钟。** `received_us` 是本机收到整条消息的 Unix 微秒时间，`exchange_time_ns` 是交易所 `time` 解析后的 UTC Unix 纳秒时间。解析器检查日历日期、时分秒、时区偏移和纳秒精度。缺少交易所时间时输出 `null`。`session` 和 `receive_index` 沿用接入层的连接编号和本地接收顺序。
 - **交易所序号。** 有有效源字段 `sequence` 时保留在 `exchange_sequence`，缺失时为 `null`。本地回调可以用 `message.depth->levels` 读取整数档位。其他 C++ 调用方在 `FeedConfig.increments` 中提供产品步长即可启用相同转换。
 
+## 模块 3 · 本地订单簿
+
+`--book` 将模块 2 的标准化事件送入内存中的 `OrderBook`。每处理完一条快照或一批更新，就输出一条 JSON。`bids` 从最高买价向下排，`asks` 从最低卖价向上排，每边最多显示十档。数组的第一个元素就是该侧最优报价。`bid_count`、`ask_count` 是本地保存的全部非零价位数。
+
+从仓库目录运行以下 PowerShell 命令，查看第三批更新处理完时的买盘和卖盘。连接结束也会输出一条 `stale` 记录，因此示例选取最后一条 `live` 盘口。
+
+```powershell
+$book = .\build\Release\marketcore-feed.exe --book --updates 3 |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.state -eq 'live' } |
+    Select-Object -Last 1
+$book.bids | Format-Table price, quantity
+$book.asks | Format-Table price, quantity
+```
+
+### 快照和更新如何改变盘口
+
+`src/order_book.cpp` 用两张 `std::map` 保存买卖盘，键是整数价格 `price_ticks`，值是该档总挂量 `quantity_units`。下面用三条可手算的消息说明更新规则。
+
+| 消息 | 买一 | 卖一 |
+|---|---|---|
+| 快照含买盘 99.99 × 120、99.98 × 200，卖盘 100.01 × 80 | 99.99 × 120 | 100.01 × 80 |
+| 同一批先把 99.99 的买量设为 60，再设为 30 | 99.99 × 30 | 100.01 × 80 |
+| 把 99.99 的买量设为 0 | 99.98 × 200 | 100.01 × 80 |
+
+- **快照替换整本。** 程序先在临时买卖表里构建新状态。整条消息通过校验后，用 `swap` 替换两张旧表。快照中省略的旧价位随之移出盘口。
+- **更新只处理涉及的价位。** 程序按到达顺序暂存本批中每个方向、每个价格的最后一次赋值。正数表示新增或覆盖，零表示删除。暂存完成后，将新节点移入主表，修改已有节点的挂量，最后推进事件位置。每个有效批次只发布一次。单写者事件循环保证读者收到完整的结果。
+- **内存保留频道可见的全部深度。** 买一撤掉后，原来的买二升为买一，第十一档也能进入展示范围。`best(BookSide::bid)` 和 `best(BookSide::ask)` 直接取树的端点。`top(n)` 各取前 `n` 档，返回持有自身数据的 `BookView`。单边为空时，该侧返回空数组，C++ 最优报价查询返回 `std::nullopt`。
+- **连接决定盘口有效期。** 首份快照前是 `waiting_for_snapshot`，成功应用快照后是 `live`。`on_session_end` 会清空该会话的盘口并发布 `stale` 和结束原因。更高编号的会话需要自己的快照。过期会话的消息和关闭通知，以及同一会话内已经应用或更早的接收位置，都不会覆盖较新的盘口。
+
+输出同时保留整数 `price_ticks`、`quantity_units` 和便于阅读的十进制 `price`、`quantity`。十进制字符串按本品种步长精确还原。其他品种可以通过 `--increments PRICE_STEP QUANTITY_STEP` 指定与标准化模块一致的步长。
+
 ## 构建与复验
 
 构建需要 C++20 编译器、CMake 3.20 及以上、Boost 1.81 及以上头文件和 OpenSSL 3 开发包。Boost.JSON 的实现编译进一个源文件。非标准依赖位置可分别通过 `-DBoost_ROOT=...` 和 `-DOPENSSL_ROOT_DIR=...` 告知 CMake。使用动态 OpenSSL 时，运行环境须能找到其 SSL 和 Crypto 动态库。本机已将这两个 DLL 放在可执行文件旁。
@@ -103,6 +135,8 @@ cmake --build build --config Release
 ```
 
 CTest 离线验证数值边界、非十进制幂的步长、买卖方向、批内重复价位、可选元数据和 UTC 时间边界。集成测试使用 Python 的 `websockets`（14 及以上）和 `cryptography`，在回环地址启动 TLS WebSocket 服务。测试证书和私钥位于忽略版本控制的 `build/test-tls`。除连接和心跳用例外，测试还会发来一批前一档合法、后一档价格步长错误的更新，核对回调输出和新会话恢复结果。
+
+订单簿的离线测试覆盖快照替换、最优档删除、第十一档补位、空盘、迟到消息和非法批次。端到端测试另用 Python 字典维护参考盘口，逐批核对 C++ 输出的总档数、排序和数量，并验证断线时清空和重连后的新快照。
 
 ```powershell
 python tests/test_feed.py .\build\Release\marketcore-feed.exe -v

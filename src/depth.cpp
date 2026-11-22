@@ -149,6 +149,17 @@ std::int64_t DecimalIncrement::units(std::string_view amount) const {
     return static_cast<std::int64_t>(count);
 }
 
+std::string DecimalIncrement::amount(std::int64_t units) const {
+    if (units < 0) throw std::invalid_argument("amount requires nonnegative units");
+    const Wide scaled = Wide{units} * coefficient_;
+    auto digits = scaled.str();
+    if (places_ > 0) {
+        if (digits.size() <= places_) digits.insert(0, places_ + 1 - digits.size(), '0');
+        digits.insert(digits.size() - places_, 1, '.');
+    }
+    return digits;
+}
+
 std::optional<ProductIncrements> coinbase_increments(std::string_view product) {
     if (product == "BTC-USD" || product == "ETH-USD") {
         return ProductIncrements{DecimalIncrement{"0.01"}, DecimalIncrement{"0.00000001"}};
