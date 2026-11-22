@@ -1,4 +1,5 @@
 #include "coinbase.hpp"
+#include "recording.hpp"
 
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
@@ -70,10 +71,11 @@ public:
     }
 
     const std::string& timeout_reason() const { return timeout_reason_; }
+    bool input_error() const { return input_error_; }
     long certificate_status() { return SSL_get_verify_result(ws_.next_layer().native_handle()); }
 
     net::awaitable<void> run(const FeedConfig& config, std::uint64_t session,
-                             const FeedSink& sink, const std::uint64_t& update_count) {
+                             const FeedSink& sink, DeliveryProgress& progress, RecordingWriter* recorder) {
         arm_timeout(15s, "connection setup timed out");
         const auto endpoints = co_await resolver_.async_resolve(config.host, config.port, net::use_awaitable);
         co_await net::async_connect(beast::get_lowest_layer(ws_), endpoints, net::use_awaitable);
@@ -84,7 +86,7 @@ public:
         }
         co_await tls.async_handshake(ssl::stream_base::client, net::use_awaitable);
         const auto authority = config.port == "443" ? config.host : config.host + ":" + config.port;
-        ws_.read_message_max(32 * 1024 * 1024);
+        ws_.read_message_max(max_frame_bytes);
         co_await ws_.async_handshake(authority, "/", net::use_awaitable);
         ws_.text(true);
         const auto request = subscribe_request(config.product);
@@ -95,7 +97,7 @@ public:
         Subscription subscription(config.product, session, sink, config.increments);
         beast::flat_buffer buffer;
         std::uint64_t index = 0;
-        while (!config.update_limit || update_count < config.update_limit) {
+        while (!progress.finished()) {
             error_code read_error;
             co_await ws_.async_read(buffer, net::redirect_error(net::use_awaitable, read_error));
             if (read_error) {
@@ -114,8 +116,23 @@ public:
             if (!ws_.got_text()) throw std::runtime_error("unexpected binary WebSocket message");
             auto raw = beast::buffers_to_string(buffer.data());
             buffer.consume(buffer.size());
+            ++index;
+            if (recorder) {
+                try {
+                    recorder->frame(session, index, us, raw);
+                } catch (...) {
+                    progress.output_failure = std::current_exception();
+                    throw;
+                }
+            }
             const bool was_ready = subscription.ready();
-            const auto control = subscription.receive(std::move(raw), ++index, us);
+            Subscription::Control control;
+            try {
+                control = subscription.receive(std::move(raw), index, us);
+            } catch (...) {
+                input_error_ = true;
+                throw;
+            }
             if (control == Subscription::Control::confirmed) {
                 std::cerr << "session=" << session << " subscriptions-confirmed\n";
             }
@@ -147,11 +164,12 @@ private:
     ws::stream<ssl::stream<tcp::socket>> ws_;
     net::steady_timer deadline_;
     std::string timeout_reason_;
+    bool input_error_ = false;
 };
 
 } // namespace
 
-void run_feed(const FeedConfig& config, const FeedSink& sink) {
+void run_feed(const FeedConfig& config, const FeedSink& sink, RecordingWriter* recorder) {
     net::io_context io;
     ssl::context tls(ssl::context::tls_client);
     configure_tls(tls, config.ca_file);
@@ -166,33 +184,20 @@ void run_feed(const FeedConfig& config, const FeedSink& sink) {
         if (connection) connection->cancel();
     });
 
-    std::uint64_t updates = 0;
-    const auto finished = [&] { return config.update_limit && updates >= config.update_limit; };
-    std::exception_ptr sink_failure;
-    const FeedSink delivery{
-        [&](const MarketMessage& message) {
-            if (finished()) return;
-            try {
-                sink.on_message(message);
-            } catch (...) {
-                sink_failure = std::current_exception();
-                throw;
-            }
-            if (message.type == MessageType::update) ++updates;
-        },
-        sink.on_session_end
-    };
+    DeliveryProgress progress{config.update_limit};
+    const auto delivery = progress.wrap(sink);
 
     const auto supervise = [&]() -> net::awaitable<void> {
         auto delay = 1s;
-        for (std::uint64_t id = 1; !stopping && !finished(); ++id) {
+        std::optional<std::string> fatal_reason;
+        for (std::uint64_t id = 1; !stopping && !progress.finished(); ++id) {
             std::cerr << "session=" << id << " connecting host=" << config.host << '\n';
             connection = std::make_shared<Connection>(io, tls);
-            const auto before = updates;
+            const auto before = progress.updates;
             std::string reason = "requested updates received";
             bool fatal = false;
             try {
-                co_await connection->run(config, id, delivery, updates);
+                co_await connection->run(config, id, delivery, progress, recorder);
             } catch (const SubscriptionRejected& ex) {
                 reason = ex.what();
                 fatal = true;
@@ -207,19 +212,31 @@ void run_feed(const FeedConfig& config, const FeedSink& sink) {
             }
             if (stopping) reason = "interrupted";
             connection->cancel();
+            if (recorder && !progress.output_failure) {
+                try {
+                    recorder->end_session(id, reason, connection->input_error());
+                } catch (...) {
+                    progress.output_failure = std::current_exception();
+                }
+            }
             connection.reset();
             sink.on_session_end(id, reason);
-            if (sink_failure) std::rethrow_exception(sink_failure);
+            if (progress.output_failure) std::rethrow_exception(progress.output_failure);
             if (stopping) break;
-            if (fatal) throw std::runtime_error(reason);
-            if (finished()) break;
-            if (updates > before) delay = 1s;
+            if (fatal) {
+                fatal_reason = reason;
+                break;
+            }
+            if (progress.finished()) break;
+            if (progress.updates > before) delay = 1s;
             std::cerr << "retry-in=" << delay.count() << "s\n";
             retry.expires_after(delay);
             error_code ignored;
             co_await retry.async_wait(net::redirect_error(net::use_awaitable, ignored));
             delay = std::min(delay * 2, 30s);
         }
+        if (recorder) recorder->finish();
+        if (fatal_reason) throw std::runtime_error(*fatal_reason);
     };
 
     std::exception_ptr failure;

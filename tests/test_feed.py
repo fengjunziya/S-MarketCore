@@ -7,6 +7,7 @@ import pathlib
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -41,6 +42,11 @@ def snapshot(price, levels=1):
 def update(price):
     return json.dumps({"type": "l2update", "product_id": "BTC-USD",
                        "changes": [["buy", str(price), "0.00000000"]]})
+
+
+def replay(path, *args):
+    return subprocess.run([EXE, "--replay", path, *args], capture_output=True, text=True,
+                          encoding="utf-8", timeout=10)
 
 
 def create_test_certificate(directory):
@@ -124,7 +130,12 @@ class FeedTest(unittest.TestCase):
                 ws.send(update(61000))
                 ws.send(confirmation(channel="level2_batch"))
 
-        result, attempts = self.exchange(scenario, "--updates", "2", "--raw")
+        with tempfile.TemporaryDirectory(dir=self.ca.parent) as directory:
+            path = pathlib.Path(directory) / "fragmented.jsonl"
+            result, attempts = self.exchange(scenario, "--updates", "2", "--raw", "--record", str(path))
+            played = replay(path, "--raw")
+            self.assertEqual(played.returncode, 0, played.stderr)
+            self.assertEqual(played.stdout, result.stdout)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(attempts, 3)
         self.assertEqual(result.stdout.splitlines(), [first, update(60000), fresh, update(61000)])
@@ -317,11 +328,141 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(rows[7]["reason"], "requested updates received")
 
     def test_certificate_host_mismatch(self):
-        result, attempts = self.exchange(lambda ws, n: None, "--updates", "1", host="localhost")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(attempts, 0)
-        self.assertEqual(result.stdout, "")
-        self.assertIn("TLS certificate verification failed", result.stderr)
+        with tempfile.TemporaryDirectory(dir=self.ca.parent) as directory:
+            path = pathlib.Path(directory) / "tls-error.jsonl"
+            result, attempts = self.exchange(lambda ws, n: None, "--updates", "1", "--record", str(path), host="localhost")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(attempts, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("TLS certificate verification failed", result.stderr)
+            played = replay(path, "--book")
+            self.assertEqual(played.returncode, 0, played.stderr)
+            self.assertIn("TLS certificate verification failed", json.loads(played.stdout)["reason"])
+
+    def test_record_replay_across_bad_input_and_buffered_confirmation(self):
+        initial = '{\n"type":"snapshot","product_id":"BTC-USD","bids":[["99.95","1.00"]],"asks":[["100.05","0.50"]]}'
+        change = '{"type":"l2update","product_id":"BTC-USD","changes":[["buy","99.95","0.75"]]}'
+        bad = '{"type":"l2update",'
+        pending = change.replace("0.75", "0.25")
+        sessions = [[confirmation(), initial, '{"type":"heartbeat","product_id":"BTC-USD"}', change, bad],
+                    [initial, pending, change, confirmation()]]
+
+        def scenario(ws, n):
+            for raw in sessions[n - 1]:
+                ws.send(raw)
+
+        with tempfile.TemporaryDirectory(dir=self.ca.parent) as directory:
+            path = pathlib.Path(directory) / "depth.jsonl"
+            live, attempts = self.exchange(scenario, "--features", "--record", str(path), "--updates", "2",
+                                           "--increments", "0.05", "0.25")
+            self.assertEqual(live.returncode, 0, live.stderr)
+            self.assertEqual(attempts, 2)
+            rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+            self.assertEqual((rows[0]["product"], rows[0]["price_increment"], rows[0]["quantity_increment"]),
+                             ("BTC-USD", "0.05", "0.25"))
+            frames = [r for r in rows if r["kind"] == "frame"]
+            self.assertEqual([(r["session"], r["receive_index"], r["raw"]) for r in frames],
+                             [(s, i, raw) for s, group in enumerate(sessions, 1) for i, raw in enumerate(group, 1)])
+            self.assertEqual([r["input_error"] for r in rows if r["kind"] == "session_end"], [True, False])
+            self.assertEqual(rows[-1], {"kind": "end", "frames": 9, "sessions": 2})
+            for pace in ("fast", "realtime"):
+                played = replay(path, "--pace", pace, "--features")
+                self.assertEqual(played.returncode, 0, played.stderr)
+                self.assertEqual(played.stdout, live.stdout)
+            raw = replay(path, "--raw")
+            self.assertEqual(raw.returncode, 0, raw.stderr)
+            self.assertEqual(raw.stdout, "\n".join([initial, change, initial, pending]) + "\n")
+            books = replay(path, "--book")
+            self.assertEqual(books.returncode, 0, books.stderr)
+            self.assertEqual([r["type"] for r in map(json.loads, books.stdout.splitlines())],
+                             ["snapshot", "update", "session_end", "snapshot", "update", "session_end"])
+            normalized = replay(path, "--normalized")
+            self.assertEqual(normalized.returncode, 0, normalized.stderr)
+            last = json.loads(normalized.stdout.splitlines()[-1])
+            self.assertEqual((last["received_us"], last["receive_index"], last["levels"][0]["quantity_units"]),
+                             (frames[6]["received_us"], 2, 1))
+
+    def test_raw_recording_can_be_viewed_as_features_and_existing_file_is_preserved(self):
+        def scenario(ws, n):
+            for raw in [confirmation(), snapshot(100), update(100)]:
+                ws.send(raw)
+
+        with tempfile.TemporaryDirectory(dir=self.ca.parent) as directory:
+            path = pathlib.Path(directory) / "raw.jsonl"
+            live, _ = self.exchange(scenario, "--raw", "--record", str(path), "--updates", "1")
+            self.assertEqual(live.returncode, 0, live.stderr)
+            original = path.read_bytes()
+            self.assertFalse(json.loads(original.splitlines()[0])["validated_depth"])
+            raw = replay(path, "--raw")
+            self.assertEqual(raw.returncode, 0, raw.stderr)
+            self.assertEqual(raw.stdout, live.stdout)
+            projected = replay(path, "--features")
+            self.assertEqual(projected.returncode, 0, projected.stderr)
+            first, second, ended = map(json.loads, projected.stdout.splitlines())
+            self.assertEqual((Decimal(first["mid_price"]), second["unavailable_reason"], ended["state"]),
+                             (Decimal("100.50"), "missing_bid", "stale"))
+            again, attempts = self.exchange(scenario, "--record", str(path), "--updates", "1")
+            self.assertNotEqual(again.returncode, 0)
+            self.assertEqual(attempts, 0)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_failed_subscription_is_a_complete_recording_without_a_snapshot(self):
+        with tempfile.TemporaryDirectory(dir=self.ca.parent) as directory:
+            path = pathlib.Path(directory) / "rejected.jsonl"
+            rejected = json.dumps({"type": "error", "message": "交易所拒绝订阅"}, ensure_ascii=False)
+            live, _ = self.exchange(lambda ws, n: ws.send(rejected),
+                                    "--record", str(path), "--book")
+            self.assertNotEqual(live.returncode, 0)
+            played = replay(path, "--book")
+            self.assertEqual(played.returncode, 0, played.stderr)
+            self.assertEqual(played.stdout, live.stdout)
+            self.assertEqual(json.loads(played.stdout)["state"], "stale")
+            self.assertIn("交易所拒绝订阅", json.loads(played.stdout)["reason"])
+
+    def test_replay_timing_and_incomplete_recordings(self):
+        header = {"kind": "header", "format": "marketcore.coinbase.level2", "version": 1, "product": "BTC-USD",
+                  "price_increment": "0.01", "quantity_increment": "0.00000001", "validated_depth": True,
+                  "update_limit": 0}
+        # The initial clock offset is arbitrary. The wall clock steps backwards between two frames.
+        start = 60_000_000
+        frames = [{"kind": "frame", "session": 1, "receive_index": i + 1, "received_us": 100 - i,
+                   "elapsed_us": start + i * 80_000, "raw": raw}
+                  for i, raw in enumerate([confirmation(), snapshot(100), update(100)])]
+        ended = {"kind": "session_end", "session": 1, "reason": "interrupted", "input_error": False,
+                 "elapsed_us": start + 200_000}
+        footer = {"kind": "end", "sessions": 1, "frames": 3}
+        rows = [header, *frames, ended, footer]
+
+        def encode(records):
+            return "".join(json.dumps(row) + "\n" for row in records).encode()
+
+        with tempfile.TemporaryDirectory(dir=self.ca.parent) as directory:
+            path = pathlib.Path(directory) / "sample.jsonl"
+            path.write_bytes(encode(rows))
+            fast = replay(path, "--features")
+            before = time.monotonic()
+            paced = replay(path, "--features", "--pace", "realtime")
+            self.assertGreaterEqual(time.monotonic() - before, 0.19)
+            self.assertEqual((fast.returncode, paced.returncode), (0, 0), fast.stderr + paced.stderr)
+            self.assertEqual(fast.stdout, paced.stdout)
+            self.assertEqual([r["received_us"] for r in map(json.loads, fast.stdout.splitlines()[:-1])], [99, 98])
+            for label, content in {
+                "missing footer": encode(rows[:-1]),
+                "cut off final line": encode(rows)[:-3],
+                "missing frame": encode([header, frames[0], frames[2], ended, footer]),
+                "missing session end": encode([header, *frames, footer]),
+                "extra data": encode(rows + [footer]),
+                "incorrect count": encode([*rows[:-1], dict(footer, frames=2)]),
+                "wrong session": encode([header, dict(frames[0], session=2), *rows[2:]]),
+                "version": encode([dict(header, version=3), *rows[1:]]),
+                "reversed elapsed time": encode([*rows[:-2], dict(ended, elapsed_us=1), footer]),
+                "unrecorded parse error": encode([*rows[:3], dict(frames[2], raw="{"), ended, footer])
+            }.items():
+                with self.subTest(label=label):
+                    path.write_bytes(content)
+                    failed = replay(path, "--features")
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn("recording line", failed.stderr)
 
     def test_heartbeat_does_not_replace_initial_snapshot(self):
         def scenario(ws, n):

@@ -49,6 +49,22 @@ std::string server_error(const json::object& message) {
 
 } // namespace
 
+FeedSink DeliveryProgress::wrap(const FeedSink& sink) {
+    return {
+        [this, &sink](const MarketMessage& message) {
+            if (finished()) return;
+            try {
+                sink.on_message(message);
+            } catch (...) {
+                output_failure = std::current_exception();
+                throw;
+            }
+            if (message.type == MessageType::update) ++updates;
+        },
+        sink.on_session_end
+    };
+}
+
 std::string subscribe_request(const std::string& product) {
     json::object message;
     message["type"] = "subscribe";
@@ -94,7 +110,7 @@ Subscription::Control Subscription::receive(std::string raw, std::uint64_t index
         sink_.on_message(message);
     } else {
         // The acknowledgement and the initial snapshot may arrive in either order.
-        if (pending_.size() >= 64 || message.raw.size() + pending_bytes_ > 32 * 1024 * 1024) {
+        if (pending_.size() >= 64 || message.raw.size() + pending_bytes_ > max_frame_bytes) {
             throw std::runtime_error("subscription acknowledgement buffer exhausted");
         }
         pending_bytes_ += message.raw.size();

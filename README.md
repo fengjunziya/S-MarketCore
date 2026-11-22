@@ -1,4 +1,4 @@
-# MarketCore · 行情接入、标准化、本地订单簿与特征计算
+# MarketCore · 行情接入、订单簿、特征计算与录制回放
 
 运行 **marketcore-feed** 会建立一条加密 WebSocket 连接，订阅 Coinbase Exchange 的一个现货品种。默认品种是 `BTC-USD`。每次连接先向下游交付一份快照，再按接收顺序交付盘口更新。命令行和其他 C++ 模块共用同一个回调接口。
 
@@ -152,6 +152,35 @@ $book.asks | Format-Table price, quantity
 - 不能计算时，`available` 为 `false`，三个数值均为 `null`。`unavailable_reason` 区分 `waiting_for_snapshot`（等待快照）、`empty_book`（空盘）、`missing_bid` 或 `missing_ask`（缺少一侧）以及 `stale_book`（会话结束）。会话结束记录的 `reason` 另行说明网络中断、主动结束等原因。
 - 本模块将完成整批更新后买一高于卖一的盘口标为 `crossed_book`，并保留两侧报价供检查。后续批次恢复正常时自动恢复指标。买卖同价时仍是有效双边报价，价差为零。
 
+## 模块 5 · 行情录制与回放
+
+从仓库目录运行以下 PowerShell 命令。`--record` 在显示实时行情的同时创建录制文件。程序收到三批更新后结束，此时可以断网，用同一份文件查看特征或十档盘口。
+
+```powershell
+$feed = '.\build\Release\marketcore-feed.exe'
+$file = ".\build\btc-usd-$(Get-Date -Format yyyyMMdd-HHmmss-fff).jsonl"
+& $feed --product BTC-USD --features --updates 3 --record $file
+& $feed --replay $file --features
+& $feed --replay $file --pace realtime --book
+```
+
+回放默认使用 `--pace fast`，读完一条就处理下一条。`--pace realtime` 从第一条事件立即开始，按录制时的单调时钟间隔交付后续事件，包括两次连接之间的等待时间。程序用同一个起点安排各条事件，前一条的处理耗时会计入间隔。两种速度都把原来的接收时间交给订单簿，按录下的会话结束事件使盘口失效。交易对、步长和在线交付批数从文件头读取。
+
+### 文件里保存什么
+
+使用 UTF-8 JSON Lines，每个物理行对应一条记录。录制点位于 WebSocket 重组完整文本之后、Coinbase 解析器之前。原文作为 JSON 字符串写入 `raw`，其中的引号和换行可以原样还原。
+
+| `kind` | 保存的内容 | 回放时的用途 |
+|---|---|---|
+| `header` | 格式版本、交易对、价格和数量步长、是否启用深度校验、更新批数上限 | 恢复当时的解析设置 |
+| `frame` | 连接编号、从 1 开始的接收序号、接收时的 Unix 微秒时间、单调时钟偏移和完整原文 | 按原顺序重新处理订阅回执、心跳、快照、更新及异常文本 |
+| `session_end` | 连接编号、结束原因、单调时钟偏移，以及最后一条输入是否触发解析错误 | 清空旧盘口，下一次连接重新等待回执和快照 |
+| `end` | 整份录制的文本消息数与已结束的会话数 | 发现缺失的文件尾，并核对消息和会话总数 |
+
+回放逐行调用在线接入使用的 `Subscription::receive`。一条订阅回执即使晚于快照到达，也会按原有规则释放暂存的行情。遇到损坏的交易所消息，原文和紧随其后的会话结束原因可以一起检查。选择 `--book` 或 `--features` 时，模块 3 和 4 会根据这些输入重新生成结果。录制未知品种时，传入 `--increments PRICE_STEP QUANTITY_STEP` 可将该品种的步长保存在文件头，供离线计算使用。
+
+录制文件采用独占创建，已有的同名文件会保留。每条记录同步写出并刷新到操作系统缓冲区。回放检查每次连接的接收序号和会话顺序，遇到缺行、截断或统计不符会报告文件行号，并以非零状态退出。由于回放按行处理，发现错误前可能已经输出了有效的前缀，可用 PowerShell 的 `$LASTEXITCODE` 判断整份录制是否通过校验。
+
 ## 构建与复验
 
 构建需要 C++20 编译器、CMake 3.20 及以上、Boost 1.81 及以上头文件和 OpenSSL 3 开发包。Boost.JSON 的实现编译进一个源文件。非标准依赖位置可分别通过 `-DBoost_ROOT=...` 和 `-DOPENSSL_ROOT_DIR=...` 告知 CMake。使用动态 OpenSSL 时，运行环境须能找到其 SSL 和 Crypto 动态库。本机已将这两个 DLL 放在可执行文件旁。
@@ -173,6 +202,8 @@ CTest 离线验证数值边界、非十进制幂的步长、买卖方向、批�
 订单簿的离线测试覆盖快照替换、最优档删除、第十一档补位、空盘、迟到消息和非法批次。端到端测试另用 Python 字典维护参考盘口，逐批核对 C++ 输出的总档数、排序和数量，并验证断线时清空和重连后的新快照。
 
 特征测试覆盖半步中间价、极大整数、挂量仅相差一个单位、单边及交叉盘口。TLS 测试用 Python 的 `Decimal` 根据预期买一和卖一独立复算三个指标，并验证批内多次修改只发布一次、会话结束清空指标和重连后重新计算。
+
+录制测试逐行比对在线特征和两种速度的回放结果，覆盖异常原文、重连、快照先于回执、缓存更新超过交付上限、原始录制转为特征、已有文件保护、时钟回拨和文件截断。
 
 ```powershell
 python tests/test_feed.py .\build\Release\marketcore-feed.exe -v

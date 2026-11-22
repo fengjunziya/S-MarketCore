@@ -4,11 +4,23 @@
 
 #include <boost/json/fwd.hpp>
 
+#include <exception>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace marketcore {
+
+inline constexpr std::size_t max_frame_bytes = 32 * 1024 * 1024;
+
+// A confirmation may release more buffered updates than the caller requested.
+struct DeliveryProgress {
+    std::uint64_t limit;
+    std::uint64_t updates = 0;
+    std::exception_ptr output_failure{};
+    bool finished() const { return limit && updates >= limit; }
+    FeedSink wrap(const FeedSink& sink);
+};
 
 class SubscriptionRejected : public std::runtime_error {
 public:

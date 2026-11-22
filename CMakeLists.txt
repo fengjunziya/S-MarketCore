@@ -13,7 +13,7 @@ find_package(OpenSSL 3 REQUIRED)
 find_package(Threads REQUIRED)
 
 add_library(marketcore-protocol STATIC src/coinbase.cpp src/depth.cpp src/order_book.cpp
-                                       src/features.cpp src/book_output.cpp)
+                                       src/features.cpp src/book_output.cpp src/recording.cpp)
 target_compile_features(marketcore-protocol PUBLIC cxx_std_20)
 set_target_properties(marketcore-protocol PROPERTIES CXX_EXTENSIONS OFF)
 target_compile_definitions(marketcore-protocol PUBLIC BOOST_ALL_NO_LIB)
@@ -24,6 +24,8 @@ add_executable(marketcore-feed src/main.cpp src/feed.cpp)
 set_target_properties(marketcore-feed PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(marketcore-feed PRIVATE marketcore-protocol OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 if(WIN32)
+    # Session-end reasons are written to UTF-8 JSON, including localized Winsock errors.
+    target_compile_definitions(marketcore-protocol PUBLIC BOOST_SYSTEM_USE_UTF8)
     target_compile_definitions(marketcore-feed PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(marketcore-feed PRIVATE ws2_32 crypt32)
 endif()
