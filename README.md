@@ -1,4 +1,4 @@
-# MarketCore · 行情接入、订单簿、特征计算与录制回放
+# MarketCore · 行情接入、订单簿、特征计算、录制回放与健康监控
 
 运行 **marketcore-feed** 会建立一条加密 WebSocket 连接，订阅 Coinbase Exchange 的一个现货品种。默认品种是 `BTC-USD`。每次连接先向下游交付一份快照，再按接收顺序交付盘口更新。命令行和其他 C++ 模块共用同一个回调接口。
 
@@ -181,6 +181,50 @@ $file = ".\build\btc-usd-$(Get-Date -Format yyyyMMdd-HHmmss-fff).jsonl"
 
 录制文件采用独占创建，已有的同名文件会保留。每条记录同步写出并刷新到操作系统缓冲区。回放检查每次连接的接收序号和会话顺序，遇到缺行、截断或统计不符会报告文件行号，并以非零状态退出。由于回放按行处理，发现错误前可能已经输出了有效的前缀，可用 PowerShell 的 `$LASTEXITCODE` 判断整份录制是否通过校验。
 
+## 模块 6 · 健康状态、输出和监控
+
+加上 `--monitor` 后，程序仍逐条处理行情，默认每秒向标准输出写一行 JSON。连接开始、发出订阅、盘口首次就绪、达到更新上限和会话结束也会触发报告。在仓库目录运行下面的 PowerShell 命令，可以一边查看摘要，一边把包含十档买卖盘及全部指标的报告保存到文件。省略 `--updates` 会持续监控。
+
+```powershell
+$feed = '.\build\Release\marketcore-feed.exe'
+$log = ".\build\health-$(Get-Date -Format yyyyMMdd-HHmmss-fff).jsonl"
+& $feed --product BTC-USD --monitor --interval-ms 1000 --updates 30 |
+    Tee-Object -FilePath $log |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Format-Table connection_state, book_state, frames_received, updates_applied, reconnects, parse_errors, spread, mid_price
+```
+
+### 怎样读一条报告
+
+| 观察对象 | 字段 | 含义 |
+|---|---|---|
+| 连接与盘口 | `connection_state`、`book_state`、`reason` | 连接经历 `connecting`、`syncing`、`ready`。输入出错时开始关闭，结束后为 `disconnected`。订单簿独立显示等待首张已确认快照、有效或过期 |
+| 行情与指标 | `bids`、`asks`、`bid_count`、`ask_count`、`spread`、`mid_price`、`imbalance` | 数组各取前十档，总档数统计整本。三个指标共用模块 4 的计算规则，`available` 与 `unavailable_reason` 给出可用性和原因 |
+| 最近活动 | `last_received_us`、`last_heartbeat_us`、`receive_age_ms`、`heartbeat_age_ms` | 前两项是本会话最后收到的完整文本和目标品种心跳的 Unix 微秒时间，后两项用单调时钟计算距报告时刻的毫秒数。新会话从空值开始 |
+| 消息和错误 | `frames_received`、`heartbeats`、`snapshots_applied`、`updates_applied`、`reconnects`、`parse_errors`、`protocol_errors` | 均从本次运行开始累计。文本消息数包含回执、心跳和损坏文本。快照、更新仅计入已应用的整批。首连之后每启动一次连接尝试计一次重连。JSON、字段和步长错误计入解析错误，订阅拒绝、快照前收到更新等计入协议错误 |
+| 积压和调度 | `pending_messages`、`pending_bytes`、`peak_pending_messages`、`peak_pending_bytes`、`timer_lag_ms` | 前四项直接读取订阅回执到达前暂存的行情及原文大小，峰值跨会话累计。就绪后在同一事件循环同步处理。`timer_lag_ms` 是最近一次在线采样定时器比计划晚执行的毫秒数 |
+| 录制完整性 | `source`、`recording_state`、`recording_error` | 在线可见 `off`、`writing`、`complete` 或 `incomplete`。回放读到合法文件尾并核对总数后为 `verified`，文件损坏为 `invalid`，输出视图处理失败时为 `unverified` |
+
+例如，心跳持续到达而价格保持不动时，`last_receive_index` 会前进，`book_receive_index` 可以保持原值。达到更新上限时先发布最后一批行情的计算结果，再进入关闭握手。停止接收后，监控保留最后一次已应用的十档、档数和接收位置供核对，将 `book_state` 标为 `stale`，三个指标同时变为 `null`。下一次连接从空盘口开始。要查看文件中最后一次有效报告的买盘，可以运行下面的命令。
+
+```powershell
+$lastLive = Get-Content -LiteralPath $log | ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.available } | Select-Object -Last 1
+$lastLive.bids | Format-Table price, quantity
+```
+
+### 离线复现一次错误与重连
+
+仓库内的教学录制使用人工报价。第一段连接先收到快照，120 毫秒后收到订阅回执，随后收到心跳和一条损坏的 JSON。第二段连接收到新快照后，最后一批更新使买一和卖一挂量相等，不平衡度变为零。
+
+```powershell
+& $feed --replay .\tests\data\monitor-reconnect.jsonl --monitor --interval-ms 50 |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Format-Table event, session, connection_state, book_state, pending_messages, parse_errors, available, imbalance
+```
+
+在线使用 Asio 定时器，等待网络数据或等待重连期间仍会刷新。回放用文件里的单调时间推进，按原节奏和快速回放得到相同报告。对于两个历史事件之间的长空档，回放显示第一次到期的静默采样，合并后续重复的空闲刷新。版本 1 录制从首条文本或会话结束开始还原连接状态。回放的 `timer_lag_ms` 为 `null`，在线定时器延迟属于原采集进程。
+
 ## 构建与复验
 
 构建需要 C++20 编译器、CMake 3.20 及以上、Boost 1.81 及以上头文件和 OpenSSL 3 开发包。Boost.JSON 的实现编译进一个源文件。非标准依赖位置可分别通过 `-DBoost_ROOT=...` 和 `-DOPENSSL_ROOT_DIR=...` 告知 CMake。使用动态 OpenSSL 时，运行环境须能找到其 SSL 和 Crypto 动态库。本机已将这两个 DLL 放在可执行文件旁。
@@ -204,6 +248,8 @@ CTest 离线验证数值边界、非十进制幂的步长、买卖方向、批�
 特征测试覆盖半步中间价、极大整数、挂量仅相差一个单位、单边及交叉盘口。TLS 测试用 Python 的 `Decimal` 根据预期买一和卖一独立复算三个指标，并验证批内多次修改只发布一次、会话结束清空指标和重连后重新计算。
 
 录制测试逐行比对在线特征和两种速度的回放结果，覆盖异常原文、重连、快照先于回执、缓存更新超过交付上限、原始录制转为特征、已有文件保护、时钟回拨和文件截断。
+
+监控的离线用例验证记录时间回拨、回执前积压、异常输入后的指标失效和新会话恢复。TLS 集成测试在连接静默时检查定时报告，核对两次会话的计数及盘口，并截断一份录制以验证文件错误的报告。
 
 ```powershell
 python tests/test_feed.py .\build\Release\marketcore-feed.exe -v

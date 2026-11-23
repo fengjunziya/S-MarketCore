@@ -35,7 +35,9 @@ struct FeedSink {
 };
 
 class RecordingWriter;
-void run_feed(const FeedConfig& config, const FeedSink& sink, RecordingWriter* recorder = nullptr);
+class HealthMonitor;
+void run_feed(const FeedConfig& config, const FeedSink& sink, RecordingWriter* recorder = nullptr,
+              HealthMonitor* monitor = nullptr);
 std::string normalized_json(const MarketMessage& message);
 
 } // namespace marketcore

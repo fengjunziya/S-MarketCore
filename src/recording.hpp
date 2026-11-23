@@ -34,7 +34,7 @@ class RecordingReader {
 public:
     explicit RecordingReader(const std::filesystem::path& path);
     const FeedConfig& config() const { return config_; }
-    void play(const FeedSink& sink, ReplayPace pace, bool need_depth);
+    void play(const FeedSink& sink, ReplayPace pace, bool need_depth, HealthMonitor* monitor = nullptr);
 
 private:
     boost::json::object next_row();

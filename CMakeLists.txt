@@ -13,7 +13,7 @@ find_package(OpenSSL 3 REQUIRED)
 find_package(Threads REQUIRED)
 
 add_library(marketcore-protocol STATIC src/coinbase.cpp src/depth.cpp src/order_book.cpp
-                                       src/features.cpp src/book_output.cpp src/recording.cpp)
+                                       src/features.cpp src/book_output.cpp src/recording.cpp src/monitor.cpp)
 target_compile_features(marketcore-protocol PUBLIC cxx_std_20)
 set_target_properties(marketcore-protocol PROPERTIES CXX_EXTENSIONS OFF)
 target_compile_definitions(marketcore-protocol PUBLIC BOOST_ALL_NO_LIB)
@@ -45,4 +45,7 @@ if(BUILD_TESTING)
     add_executable(marketcore-feature-tests tests/test_features.cpp)
     target_link_libraries(marketcore-feature-tests PRIVATE marketcore-protocol)
     add_test(NAME top-of-book-features COMMAND marketcore-feature-tests)
+    add_test(NAME health-monitor-replay COMMAND marketcore-feed --monitor --interval-ms 50
+             --replay "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/monitor-reconnect.jsonl")
+    set_tests_properties(health-monitor-replay PROPERTIES PASS_REGULAR_EXPRESSION "\"recording_state\":\"verified\"")
 endif()

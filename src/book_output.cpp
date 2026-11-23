@@ -8,13 +8,18 @@ namespace marketcore {
 namespace json = boost::json;
 namespace {
 
+const char* state_name(BookState state) {
+    switch (state) {
+        case BookState::waiting_for_snapshot: return "waiting_for_snapshot";
+        case BookState::live: return "live";
+        case BookState::stale: return "stale";
+    }
+    throw std::logic_error("unknown book state");
+}
+
 json::object event_fields(const BookView& view, std::string_view end_reason) {
     json::object out;
-    switch (view.state) {
-        case BookState::waiting_for_snapshot: out["state"] = "waiting_for_snapshot"; break;
-        case BookState::live: out["state"] = "live"; break;
-        case BookState::stale: out["state"] = "stale"; break;
-    }
+    out["state"] = state_name(view.state);
     out["product"] = view.product;
     out["session"] = view.session;
     if (view.position) {
@@ -51,10 +56,7 @@ const char* reason_code(FeatureUnavailable reason) {
     throw std::logic_error("unknown feature availability reason");
 }
 
-} // namespace
-
-std::string book_json(const BookView& view, std::string_view end_reason) {
-    auto out = event_fields(view, end_reason);
+void add_depth(json::object& out, const BookView& view) {
     out["bid_count"] = view.bid_count;
     out["ask_count"] = view.ask_count;
     const auto quotes = [&](const auto& levels) {
@@ -65,6 +67,29 @@ std::string book_json(const BookView& view, std::string_view end_reason) {
     };
     out["bids"] = quotes(view.bids);
     out["asks"] = quotes(view.asks);
+}
+
+void add_features(json::object& out, const BookView& view, const FeatureResult& result) {
+    if (const auto* values = std::get_if<FeatureValues>(&result)) {
+        out["available"] = true;
+        out["unavailable_reason"] = nullptr;
+        out["spread"] = view.increments.price.amount(values->spread_ticks);
+        out["mid_price"] = view.increments.price.amount_from_half_units(values->mid_half_ticks);
+        out["imbalance"] = values->imbalance;
+    } else {
+        out["available"] = false;
+        out["unavailable_reason"] = reason_code(std::get<FeatureUnavailable>(result));
+        out["spread"] = nullptr;
+        out["mid_price"] = nullptr;
+        out["imbalance"] = nullptr;
+    }
+}
+
+} // namespace
+
+std::string book_json(const BookView& view, std::string_view end_reason) {
+    auto out = event_fields(view, end_reason);
+    add_depth(out, view);
     return json::serialize(out);
 }
 
@@ -83,20 +108,19 @@ std::string features_json(const FeatureSnapshot& snapshot, std::string_view end_
     };
     out["best_bid"] = best(view.bids);
     out["best_ask"] = best(view.asks);
-    if (const auto* values = std::get_if<FeatureValues>(&snapshot.result)) {
-        out["available"] = true;
-        out["unavailable_reason"] = nullptr;
-        out["spread"] = view.increments.price.amount(values->spread_ticks);
-        out["mid_price"] = view.increments.price.amount_from_half_units(values->mid_half_ticks);
-        out["imbalance"] = values->imbalance;
-    } else {
-        out["available"] = false;
-        out["unavailable_reason"] = reason_code(std::get<FeatureUnavailable>(snapshot.result));
-        out["spread"] = nullptr;
-        out["mid_price"] = nullptr;
-        out["imbalance"] = nullptr;
-    }
+    add_features(out, view, snapshot.result);
     return json::serialize(out);
+}
+
+json::object monitor_book_fields(const BookView& view) {
+    json::object out{{"product", view.product}, {"session", view.session}, {"book_state", state_name(view.state)}};
+    out["price_increment"] = view.increments.price.text();
+    out["quantity_increment"] = view.increments.quantity.text();
+    out["book_receive_index"] = view.position ? json::value(view.position->receive_index) : json::value(nullptr);
+    out["book_received_us"] = view.position ? json::value(view.position->received_us) : json::value(nullptr);
+    add_depth(out, view);
+    add_features(out, view, calculate_feature_values(view));
+    return out;
 }
 
 } // namespace marketcore

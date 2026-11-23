@@ -1,4 +1,5 @@
 #include "coinbase.hpp"
+#include "monitor.hpp"
 #include "recording.hpp"
 
 #include <boost/asio.hpp>
@@ -91,6 +92,7 @@ public:
         ws_.text(true);
         const auto request = subscribe_request(config.product);
         co_await ws_.async_write(net::buffer(request), net::use_awaitable);
+        if (progress.monitor) progress.monitor->subscribed();
         std::cerr << "session=" << session << " subscribe-sent product=" << config.product << '\n';
 
         arm_timeout(20s, "subscription confirmation or snapshot timed out");
@@ -117,6 +119,7 @@ public:
             auto raw = beast::buffers_to_string(buffer.data());
             buffer.consume(buffer.size());
             ++index;
+            if (progress.monitor) progress.monitor->received(index, us);
             if (recorder) {
                 try {
                     recorder->frame(session, index, us, raw);
@@ -128,7 +131,7 @@ public:
             const bool was_ready = subscription.ready();
             Subscription::Control control;
             try {
-                control = subscription.receive(std::move(raw), index, us);
+                control = progress.receive(subscription, std::move(raw), index, us);
             } catch (...) {
                 input_error_ = true;
                 throw;
@@ -169,28 +172,31 @@ private:
 
 } // namespace
 
-void run_feed(const FeedConfig& config, const FeedSink& sink, RecordingWriter* recorder) {
+void run_feed(const FeedConfig& config, const FeedSink& sink, RecordingWriter* recorder, HealthMonitor* monitor) {
     net::io_context io;
     ssl::context tls(ssl::context::tls_client);
     configure_tls(tls, config.ca_file);
     std::shared_ptr<Connection> connection;
     net::steady_timer retry(io);
     bool stopping = false;
-    net::signal_set signals(io, SIGINT, SIGTERM);
-    signals.async_wait([&](error_code ec, int) {
-        if (ec) return;
+    const auto stop = [&] {
         stopping = true;
         retry.cancel();
         if (connection) connection->cancel();
+    };
+    net::signal_set signals(io, SIGINT, SIGTERM);
+    signals.async_wait([&](error_code ec, int) {
+        if (!ec) stop();
     });
 
-    DeliveryProgress progress{config.update_limit};
+    DeliveryProgress progress{config.update_limit, monitor};
     const auto delivery = progress.wrap(sink);
 
     const auto supervise = [&]() -> net::awaitable<void> {
         auto delay = 1s;
         std::optional<std::string> fatal_reason;
         for (std::uint64_t id = 1; !stopping && !progress.finished(); ++id) {
+            if (monitor) monitor->begin_session(id, true);
             std::cerr << "session=" << id << " connecting host=" << config.host << '\n';
             connection = std::make_shared<Connection>(io, tls);
             const auto before = progress.updates;
@@ -201,6 +207,9 @@ void run_feed(const FeedConfig& config, const FeedSink& sink, RecordingWriter* r
             } catch (const SubscriptionRejected& ex) {
                 reason = ex.what();
                 fatal = true;
+            } catch (const std::ios_base::failure& ex) {
+                reason = ex.what();
+                progress.output_failure = std::current_exception();
             } catch (const std::exception& ex) {
                 reason = ex.what();
             }
@@ -220,7 +229,7 @@ void run_feed(const FeedConfig& config, const FeedSink& sink, RecordingWriter* r
                 }
             }
             connection.reset();
-            sink.on_session_end(id, reason);
+            delivery.on_session_end(id, reason);
             if (progress.output_failure) std::rethrow_exception(progress.output_failure);
             if (stopping) break;
             if (fatal) {
@@ -235,13 +244,39 @@ void run_feed(const FeedConfig& config, const FeedSink& sink, RecordingWriter* r
             co_await retry.async_wait(net::redirect_error(net::use_awaitable, ignored));
             delay = std::min(delay * 2, 30s);
         }
-        if (recorder) recorder->finish();
+        if (recorder) {
+            recorder->finish();
+            if (monitor) monitor->recording_finished();
+        }
         if (fatal_reason) throw std::runtime_error(*fatal_reason);
     };
 
     std::exception_ptr failure;
+    net::steady_timer refresh(io);
+    bool done = false;
+    const auto sample = [&]() -> net::awaitable<void> {
+        while (!done) {
+            refresh.expires_after(monitor->interval());
+            const auto due = refresh.expiry();
+            error_code ec;
+            co_await refresh.async_wait(net::redirect_error(net::use_awaitable, ec));
+            if (ec || done) co_return;
+            const auto lag = std::chrono::steady_clock::now() - due;
+            monitor->timer_sample(std::chrono::duration_cast<std::chrono::milliseconds>(lag).count());
+        }
+    };
+    if (monitor) {
+        net::co_spawn(io, sample(), [&](std::exception_ptr ex) {
+            if (ex) {
+                failure = ex;
+                stop();
+            }
+        });
+    }
     net::co_spawn(io, supervise(), [&](std::exception_ptr ex) {
-        failure = ex;
+        if (!failure) failure = ex;
+        done = true;
+        refresh.cancel();
         signals.cancel();
     });
     io.run();

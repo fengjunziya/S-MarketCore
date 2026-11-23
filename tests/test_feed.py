@@ -401,6 +401,10 @@ class FeedTest(unittest.TestCase):
             first, second, ended = map(json.loads, projected.stdout.splitlines())
             self.assertEqual((Decimal(first["mid_price"]), second["unavailable_reason"], ended["state"]),
                              (Decimal("100.50"), "missing_bid", "stale"))
+            monitored = replay(path, "--monitor")
+            self.assertEqual(monitored.returncode, 0, monitored.stderr)
+            limited = next(row for row in map(json.loads, monitored.stdout.splitlines()) if row["event"] == "update_limit")
+            self.assertEqual((limited["book_state"], limited["unavailable_reason"]), ("live", "missing_bid"))
             again, attempts = self.exchange(scenario, "--record", str(path), "--updates", "1")
             self.assertNotEqual(again.returncode, 0)
             self.assertEqual(attempts, 0)
@@ -418,6 +422,95 @@ class FeedTest(unittest.TestCase):
             self.assertEqual(played.stdout, live.stdout)
             self.assertEqual(json.loads(played.stdout)["state"], "stale")
             self.assertIn("交易所拒绝订阅", json.loads(played.stdout)["reason"])
+            monitored = replay(path, "--monitor")
+            self.assertEqual(monitored.returncode, 0, monitored.stderr)
+            last = json.loads(monitored.stdout.splitlines()[-1])
+            self.assertEqual((last["parse_errors"], last["protocol_errors"], last["recording_state"]), (0, 1, "verified"))
+
+    def test_monitor_idle_backlog_reconnect_and_replay(self):
+        initial, staged = snapshot(100, levels=12), update(100)
+
+        def scenario(ws, n):
+            if n == 1:
+                ws.send(initial)
+                ws.send(staged)
+                time.sleep(0.35)  # The real pending queue should be visible before acknowledgement.
+                ws.send(confirmation())
+                ws.send('{"type":"heartbeat","product_id":"BTC-USD"}')
+                ws.send('{"type":"heartbeat","product_id":"ETH-USD"}')
+                time.sleep(0.35)  # Keep the top of book unchanged and the timer running.
+                ws.send('{"type":')
+            else:
+                ws.send(confirmation())
+                ws.send(snapshot(200))
+                ws.send('{"type":"l2update","product_id":"BTC-USD","changes":[["buy","200","2"]]}')
+
+        args = ["--monitor", "--interval-ms", "50"]
+        with tempfile.TemporaryDirectory(dir=self.ca.parent) as directory:
+            path = pathlib.Path(directory) / "monitor.jsonl"
+            live, attempts = self.exchange(scenario, *args, "--updates", "2", "--record", str(path))
+            self.assertEqual(live.returncode, 0, live.stderr)
+            self.assertEqual(attempts, 2)
+            reports = list(map(json.loads, live.stdout.splitlines()))
+            self.assertTrue(any(r["event"] == "sample" and r["pending_messages"] == 2 and
+                                r["pending_bytes"] == len(initial) + len(staged) for r in reports))
+            quiet = [r for r in reports if r["event"] == "sample" and r["connection_state"] == "ready" and
+                     r["frames_received"] == 5 and r["heartbeats"] == 1]
+            self.assertTrue(any(r["heartbeat_age_ms"] >= 50 and r["receive_age_ms"] >= 40 and
+                                r["timer_lag_ms"] >= 0 and r["available"] for r in quiet))
+            ready = next(r for r in reports if r["event"] == "ready")
+            self.assertEqual((ready["book_receive_index"], ready["last_receive_index"], ready["updates_applied"]), (2, 3, 1))
+            self.assertEqual([Decimal(q["price"]) for q in ready["bids"]], list(range(99, 89, -1)))
+            self.assertEqual((ready["bid_count"], ready["spread"], ready["mid_price"]), (11, "2.00", "100.00"))
+            ended = next(r for r in reports if r["event"] == "session_end")
+            self.assertEqual((ended["book_state"], ended["unavailable_reason"], ended["bids"]),
+                             ("stale", "stale_book", ready["bids"]))
+            new = next(r for r in reports if r["event"] == "session_start" and r["session"] == 2)
+            self.assertEqual((new["connection_state"], new["book_state"], new["bids"], new["last_heartbeat_us"]),
+                             ("connecting", "waiting_for_snapshot", [], None))
+            final = reports[-1]
+            counters = ["frames_received", "snapshots_applied", "updates_applied", "reconnects", "heartbeats",
+                        "parse_errors", "protocol_errors", "pending_messages", "peak_pending_messages"]
+            self.assertEqual([final[k] for k in counters], [9, 2, 2, 1, 1, 1, 0, 0, 2])
+            self.assertEqual(final["recording_state"], "complete")
+            fast, paced = replay(path, *args), replay(path, *args, "--pace", "realtime")
+            self.assertEqual((fast.returncode, paced.returncode), (0, 0), fast.stderr + paced.stderr)
+            self.assertEqual(fast.stdout, paced.stdout)
+            historical = json.loads(fast.stdout.splitlines()[-1])
+            self.assertEqual(historical["recording_state"], "verified")
+            for key in counters + ["last_received_us", "book_receive_index", "bids", "asks", "reason"]:
+                self.assertEqual(historical[key], final[key], key)
+
+            # Cut the tape just after the first acknowledgement, while the replayed book is live.
+            broken = pathlib.Path(directory) / "cut.jsonl"
+            broken.write_bytes(b"".join(path.read_bytes().splitlines(keepends=True)[:4]))
+            played = replay(broken, *args)
+            self.assertNotEqual(played.returncode, 0)
+            failure = json.loads(played.stdout.splitlines()[-1])
+            self.assertEqual((failure["recording_state"], failure["connection_state"], failure["book_state"],
+                              failure["available"], failure["parse_errors"]), ("invalid", "unknown", "stale", False, 0))
+            self.assertIn("recording line 5", failure["recording_error"])
+
+    def test_monitor_recorded_clock_and_error_boundary(self):
+        path = ROOT / "tests" / "data" / "monitor-reconnect.jsonl"
+        args = ["--monitor", "--interval-ms", "50"]
+        fast, paced = replay(path, *args), replay(path, *args, "--pace", "realtime")
+        self.assertEqual((fast.returncode, paced.returncode), (0, 0), fast.stderr + paced.stderr)
+        self.assertEqual(fast.stdout, paced.stdout)
+        rows = list(map(json.loads, fast.stdout.splitlines()))
+        samples = {r["elapsed_us"]: r for r in rows if r["event"] == "sample"}
+        self.assertEqual(samples[50_000]["pending_messages"], 1)
+        self.assertEqual((samples[170_000]["last_received_us"], samples[170_000]["receive_age_ms"]), (900000, 50))
+        self.assertEqual((samples[220_000]["last_heartbeat_us"], samples[220_000]["heartbeat_age_ms"]), (890000, 40))
+        closing = samples[270_000]
+        self.assertEqual((closing["connection_state"], closing["book_state"], closing["parse_errors"],
+                          closing["available"], closing["spread"]), ("closing", "stale", 1, False, None))
+        limited = next(row for row in rows if row["event"] == "update_limit")
+        self.assertEqual((limited["reconnects"], limited["book_receive_index"], limited["mid_price"],
+                          limited["imbalance"]), (1, 3, "105.005", 0))
+        closing = samples[570_000]
+        self.assertEqual((closing["connection_state"], closing["available"], closing["bids"]),
+                         ("closing", False, limited["bids"]))
 
     def test_replay_timing_and_incomplete_recordings(self):
         header = {"kind": "header", "format": "marketcore.coinbase.level2", "version": 1, "product": "BTC-USD",

@@ -1,5 +1,6 @@
 #include "recording.hpp"
 #include "coinbase.hpp"
+#include "monitor.hpp"
 
 #include <boost/json.hpp>
 #include <array>
@@ -41,14 +42,26 @@ std::string_view string_field(const json::object& row, const char* key) {
 
 class ReplayClock {
 public:
-    explicit ReplayClock(ReplayPace pace) : pace_(pace) {}
+    ReplayClock(ReplayPace pace, HealthMonitor* monitor) : pace_(pace), monitor_(monitor) {}
     void advance(std::int64_t elapsed) {
         if (elapsed < 0 || elapsed < last_) throw std::runtime_error("recording time went backwards");
         if (last_ < 0) {
             first_ = elapsed;
             start_ = Clock::now();
+        } else if (monitor_) {
+            // Show the first quiet interval. A sparse recording need not print identical books for an entire gap.
+            if (const auto due = monitor_->idle_deadline_before(elapsed)) {
+                wait_until(*due);
+                monitor_->replay_time(*due);
+                monitor_->timer_sample();
+            }
         }
+        wait_until(elapsed);
+        if (monitor_) monitor_->replay_time(elapsed);
         last_ = elapsed;
+    }
+private:
+    void wait_until(std::int64_t elapsed) const {
         if (pace_ == ReplayPace::realtime) {
             const Micros offset{elapsed - first_};
             if (offset > std::chrono::duration_cast<Micros>(Clock::time_point::max() - start_)) {
@@ -57,8 +70,8 @@ public:
             std::this_thread::sleep_until(start_ + offset);
         }
     }
-private:
     ReplayPace pace_;
+    HealthMonitor* monitor_;
     std::int64_t first_ = 0;
     std::int64_t last_ = -1;
     Clock::time_point start_;
@@ -157,26 +170,12 @@ RecordingReader::RecordingReader(const std::filesystem::path& path) : input_(pat
     }
 }
 
-void RecordingReader::play(const FeedSink& sink, ReplayPace pace, bool need_depth) {
-    DeliveryProgress progress{config_.update_limit};
+void RecordingReader::play(const FeedSink& sink, ReplayPace pace, bool need_depth, HealthMonitor* monitor) {
+    DeliveryProgress progress{config_.update_limit, monitor};
     const auto protocol_steps = validated_depth_ ? config_.increments : std::nullopt;
-    const FeedSink output{
-        [&](const MarketMessage& message) {
-            if (need_depth && !message.depth && config_.increments) {
-                // A raw-only capture can later be viewed as a book without changing which frames it accepted.
-                auto typed = message;
-                const auto doc = json::parse(message.raw);
-                typed.depth = normalize_depth(doc.as_object(), message.type, config_.product, *config_.increments);
-                sink.on_message(typed);
-            } else {
-                sink.on_message(message);
-            }
-        },
-        sink.on_session_end
-    };
-    const auto delivery = progress.wrap(output);
+    const auto delivery = progress.wrap(sink, (need_depth || monitor) ? &config_ : nullptr);
     std::optional<Subscription> subscription;
-    ReplayClock clock(pace);
+    ReplayClock clock(pace, monitor);
     std::uint64_t sessions = 0, frames = 0, session_frames = 0;
     std::optional<std::string> input_error;
     try {
@@ -189,6 +188,7 @@ void RecordingReader::play(const FeedSink& sink, ReplayPace pace, bool need_dept
                 if (input_.peek() != std::char_traits<char>::eof() || input_.bad()) {
                     throw std::runtime_error("unexpected data or read error after recording end");
                 }
+                if (monitor) monitor->recording_finished();
                 return;
             }
             const auto session = integer<std::uint64_t>(row, "session");
@@ -201,7 +201,7 @@ void RecordingReader::play(const FeedSink& sink, ReplayPace pace, bool need_dept
                 }
                 const auto reason = string_field(row, "reason");
                 clock.advance(elapsed);
-                sink.on_session_end(session, reason);
+                delivery.on_session_end(session, reason);
                 subscription.reset();
                 session_frames = 0;
                 input_error.reset();
@@ -216,10 +216,14 @@ void RecordingReader::play(const FeedSink& sink, ReplayPace pace, bool need_dept
             const auto us = integer<std::int64_t>(row, "received_us");
             const auto raw = string_field(row, "raw");
             if (raw.size() > max_frame_bytes) throw std::runtime_error("recorded frame exceeds size limit");
-            if (!subscription) subscription.emplace(config_.product, session, delivery, protocol_steps);
             clock.advance(elapsed);
+            if (!subscription) {
+                subscription.emplace(config_.product, session, delivery, protocol_steps);
+                if (monitor) monitor->begin_session(session, false);
+            }
+            if (monitor) monitor->received(index, us);
             try {
-                subscription->receive(std::string(raw), index, us);
+                progress.receive(*subscription, std::string(raw), index, us);
             } catch (const std::exception& error) {
                 if (progress.output_failure) std::rethrow_exception(progress.output_failure);
                 // A bad exchange frame belongs in the recording. Its session must end next.
@@ -229,7 +233,9 @@ void RecordingReader::play(const FeedSink& sink, ReplayPace pace, bool need_dept
             ++frames;
         }
     } catch (const std::exception& error) {
-        throw error_at_line(error);
+        auto detail = error_at_line(error);
+        if (monitor) monitor->recording_failed(detail.what(), !progress.output_failure);
+        throw detail;
     }
 }
 

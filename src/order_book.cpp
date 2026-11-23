@@ -23,6 +23,10 @@ bool OrderBook::end_session(std::uint64_t session) {
     return true;
 }
 
+void OrderBook::begin_session(std::uint64_t session) {
+    if (session > session_) reset(session, BookState::waiting_for_snapshot);
+}
+
 void OrderBook::commit_changes(Levels& levels, Levels& changes) {
     // All nodes are allocated during staging. Both maps use the same allocator.
     while (!changes.empty()) {
@@ -41,7 +45,7 @@ bool OrderBook::apply(const MarketMessage& message) {
     if (!message.depth) throw std::invalid_argument("order book requires normalized depth");
     const auto& depth = *message.depth;
     if (depth.product != product_) return false;
-    if (message.session > session_) reset(message.session, BookState::waiting_for_snapshot);
+    begin_session(message.session);
     if (position_ && message.receive_index <= position_->receive_index) return false;
 
     const bool snapshot = message.type == MessageType::snapshot;

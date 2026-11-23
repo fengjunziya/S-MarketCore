@@ -31,6 +31,7 @@ struct BookView {
 class OrderBook {
 public:
     OrderBook(std::string product, ProductIncrements increments);
+    void begin_session(std::uint64_t session);
     bool apply(const MarketMessage& message); // True when a complete batch was applied.
     bool end_session(std::uint64_t session);
     std::optional<DepthLevel> best(BookSide side) const;
