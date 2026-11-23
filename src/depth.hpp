@@ -38,6 +38,7 @@ struct DepthLevel {
     BookSide side;
     std::int64_t price_ticks;
     std::int64_t quantity_units; // Absolute size. Zero in an update removes the level.
+    bool operator==(const DepthLevel&) const = default;
 };
 
 struct NormalizedDepth {

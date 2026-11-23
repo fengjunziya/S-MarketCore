@@ -21,6 +21,11 @@ target_link_libraries(marketcore-protocol PUBLIC Boost::headers)
 target_include_directories(marketcore-protocol PUBLIC src)
 
 add_executable(marketcore-feed src/main.cpp src/feed.cpp)
+add_executable(marketcore-bench benchmarks/benchmark.cpp)
+set_target_properties(marketcore-bench PROPERTIES CXX_EXTENSIONS OFF)
+target_compile_definitions(marketcore-bench PRIVATE MARKETCORE_BENCH_CONFIG="$<CONFIG>"
+    MARKETCORE_BENCH_COMPILER="${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+target_link_libraries(marketcore-bench PRIVATE marketcore-protocol Threads::Threads)
 set_target_properties(marketcore-feed PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(marketcore-feed PRIVATE marketcore-protocol OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 if(WIN32)
@@ -32,6 +37,7 @@ endif()
 if(MSVC)
     target_compile_options(marketcore-protocol PRIVATE /bigobj /W4 /utf-8)
     target_compile_options(marketcore-feed PRIVATE /bigobj /W4 /utf-8)
+    target_compile_options(marketcore-bench PRIVATE /bigobj /W4 /utf-8)
 endif()
 
 include(CTest)
@@ -48,4 +54,8 @@ if(BUILD_TESTING)
     add_test(NAME health-monitor-replay COMMAND marketcore-feed --monitor --interval-ms 50
              --replay "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/monitor-reconnect.jsonl")
     set_tests_properties(health-monitor-replay PROPERTIES PASS_REGULAR_EXPRESSION "\"recording_state\":\"verified\"")
+    add_test(NAME fixed-replay-benchmark COMMAND marketcore-bench
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/monitor-reconnect.jsonl" --runs 2)
+    set_tests_properties(fixed-replay-benchmark PROPERTIES PASS_REGULAR_EXPRESSION
+        "\"sessions\":2,\"snapshots\":2,\"updates\":1")
 endif()

@@ -11,6 +11,7 @@ struct FeatureValues {
     std::int64_t spread_ticks;
     std::uint64_t mid_half_ticks; // Count of half price increments.
     double imbalance;
+    bool operator==(const FeatureValues&) const = default;
 };
 
 enum class FeatureUnavailable { waiting_for_snapshot, stale_book, empty_book, missing_bid, missing_ask, crossed_book };

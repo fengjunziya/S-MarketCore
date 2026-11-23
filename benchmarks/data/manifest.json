@@ -1,0 +1,17 @@
+{
+  "source": "Coinbase Exchange WebSocket level2_batch and heartbeat",
+  "archive": "coinbase-btc-usd-5000.jsonl.gz",
+  "archive_sha256": "4c08c2b179db6e337d181792ec1af56ff5f985be87575d11ddde3c4f64e7daf0",
+  "recording_sha256": "e0ba07fa9e24575059808b9fd9c5cebe93bde74ec58b62eef6f8955774b36e50",
+  "book_sha256_lf": "6eb444c1a70cac642888423e69339215a7d93f803b7cfbb07f56f1219ff2a253",
+  "features_sha256_lf": "3e890331e3df67574c4fcd7b5930941f95924de1398987a92cb0caa48a1da7cd",
+  "live_features_sha256_crlf": "0b4a5453ee9edcdb2ef67b02c42b22d08dcd3ea803af10f0ed658cf1b146c51b",
+  "expected": {
+    "product": "BTC-USD",
+    "sessions": 1,
+    "snapshots": 1,
+    "updates": 5000,
+    "snapshot_levels": 36356,
+    "update_levels": 74237
+  }
+}

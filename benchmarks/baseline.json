@@ -1,0 +1,86 @@
+{
+  "build_config": "Release",
+  "compiler": "MSVC 19.44.35217.0",
+  "product": "BTC-USD",
+  "sessions": 1,
+  "snapshots": 1,
+  "updates": 5000,
+  "snapshot_levels": 36356,
+  "update_levels": 74237,
+  "warmup_runs": 1,
+  "runs": 7,
+  "snapshot_us": {
+    "samples": 7,
+    "parse": {
+      "p50": 2240.7,
+      "p99": 2608.1
+    },
+    "normalize": {
+      "p50": 6612.0,
+      "p99": 7441.7
+    },
+    "apply": {
+      "p50": 1757.2,
+      "p99": 2472.1
+    },
+    "features": {
+      "p50": 0.4,
+      "p99": 0.7
+    },
+    "total": {
+      "p50": 10809.6,
+      "p99": 12155.2
+    }
+  },
+  "update_us": {
+    "samples": 35000,
+    "parse": {
+      "p50": 0.8,
+      "p99": 7.8
+    },
+    "normalize": {
+      "p50": 1.4,
+      "p99": 18.5
+    },
+    "apply": {
+      "p50": 1.0,
+      "p99": 17.2
+    },
+    "features": {
+      "p50": 0.1,
+      "p99": 0.2
+    },
+    "total": {
+      "p50": 3.3,
+      "p99": 43.5
+    }
+  },
+  "updates_per_second": 151852.4480133144,
+  "updates_per_second_by_run": [
+    151852.4480133144,
+    151874.12672377133,
+    156441.64101023757,
+    153606.99956375614,
+    150262.5086025286,
+    149168.23790543928,
+    146463.92154220652
+  ],
+  "formatted_rows": 5002,
+  "formatted_bytes_lf": 2809998,
+  "format_features_ms": 10.5495,
+  "recording_bytes": 5128667,
+  "verified_sha256": {
+    "recording_sha256": "e0ba07fa9e24575059808b9fd9c5cebe93bde74ec58b62eef6f8955774b36e50",
+    "book_sha256_lf": "6eb444c1a70cac642888423e69339215a7d93f803b7cfbb07f56f1219ff2a253",
+    "features_sha256_lf": "3e890331e3df67574c4fcd7b5930941f95924de1398987a92cb0caa48a1da7cd"
+  },
+  "io": {
+    "warm_read_ms": 0.5962,
+    "file_write_flush_per_row_ms": 10.1403,
+    "cli_replay_features_to_null_ms": 102.952,
+    "terminal": {
+      "rows": 100,
+      "write_flush_ms": 7.0014
+    }
+  }
+}

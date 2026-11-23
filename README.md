@@ -225,6 +225,16 @@ $lastLive.bids | Format-Table price, quantity
 
 在线使用 Asio 定时器，等待网络数据或等待重连期间仍会刷新。回放用文件里的单调时间推进，按原节奏和快速回放得到相同报告。对于两个历史事件之间的长空档，回放显示第一次到期的静默采样，合并后续重复的空闲刷新。版本 1 录制从首条文本或会话结束开始还原连接状态。回放的 `timer_lag_ms` 为 `null`，在线定时器延迟属于原采集进程。
 
+## A1 性能基准
+
+固定样本包含 Coinbase BTC-USD 的一份完整快照和 5,000 批真实更新。脚本先核对重复回放的十档盘口和因子，再用 Release 程序测各阶段的 p50、p99 和每秒处理批数。复测使用仓库内的压缩录制，可以离线运行。
+
+```powershell
+python .\benchmarks\run.py
+```
+
+在本机 Ryzen 7 9800X3D 上，增量从原始 JSON 到三个因子算出的 p50 为 3.3 µs，p99 为 43.5 µs。分阶段耗时、完整命令行回放、文件与终端写出测量见基准报告。[性能基线与复现方法](benchmarks/BASELINE.md)
+
 ## 构建与复验
 
 构建需要 C++20 编译器、CMake 3.20 及以上、Boost 1.81 及以上头文件和 OpenSSL 3 开发包。Boost.JSON 的实现编译进一个源文件。非标准依赖位置可分别通过 `-DBoost_ROOT=...` 和 `-DOPENSSL_ROOT_DIR=...` 告知 CMake。使用动态 OpenSSL 时，运行环境须能找到其 SSL 和 Crypto 动态库。本机已将这两个 DLL 放在可执行文件旁。
