@@ -5,6 +5,7 @@
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
 #include <boost/beast/websocket/ssl.hpp>
 #include <openssl/err.h>
@@ -25,6 +26,7 @@ namespace {
 namespace net = boost::asio;
 namespace ssl = net::ssl;
 namespace beast = boost::beast;
+namespace http = beast::http;
 namespace ws = beast::websocket;
 using tcp = net::ip::tcp;
 using boost::system::error_code;
@@ -72,26 +74,53 @@ public:
     }
 
     const std::string& timeout_reason() const { return timeout_reason_; }
+    std::string_view setup_stage() const { return setup_stage_; }
+    bool synchronized() const { return synchronized_; }
     bool input_error() const { return input_error_; }
     long certificate_status() { return SSL_get_verify_result(ws_.next_layer().native_handle()); }
 
     net::awaitable<void> run(const FeedConfig& config, std::uint64_t session,
                              const FeedSink& sink, DeliveryProgress& progress, RecordingWriter* recorder) {
         arm_timeout(15s, "connection setup timed out");
-        const auto endpoints = co_await resolver_.async_resolve(config.host, config.port, net::use_awaitable);
-        co_await net::async_connect(beast::get_lowest_layer(ws_), endpoints, net::use_awaitable);
+        const auto& peer_host = config.proxy ? config.proxy->host : config.host;
+        const auto& peer_port = config.proxy ? config.proxy->port : config.port;
+        auto& socket = beast::get_lowest_layer(ws_);
+        setup_stage_ = "DNS resolution";
+        const auto endpoints = co_await resolver_.async_resolve(peer_host, peer_port, net::use_awaitable);
+        setup_stage_ = "TCP connect";
+        co_await net::async_connect(socket, endpoints, net::use_awaitable);
+        const std::string hostname = config.host.find(':') == std::string::npos
+            ? config.host : "[" + config.host + "]";
+        const std::string destination = hostname + ":" + config.port;
+        if (config.proxy) {
+            setup_stage_ = "HTTP proxy CONNECT";
+            http::request<http::empty_body> request{http::verb::connect, destination, 11};
+            request.set(http::field::host, destination);
+            co_await http::async_write(socket, request, net::use_awaitable);
+            beast::flat_buffer buffer;
+            http::response_parser<http::empty_body> reply;
+            co_await http::async_read_header(socket, buffer, reply, net::use_awaitable);
+            const auto status = reply.get().result_int();
+            if (status < 200 || status >= 300) {
+                throw std::runtime_error("proxy returned HTTP " + std::to_string(status));
+            }
+        }
+        setup_stage_ = "TLS handshake";
         auto& tls = ws_.next_layer();
         tls.set_verify_callback(ssl::host_name_verification(config.host));
         if (!SSL_set_tlsext_host_name(tls.native_handle(), config.host.c_str())) {
             throw std::runtime_error("could not set TLS server name");
         }
         co_await tls.async_handshake(ssl::stream_base::client, net::use_awaitable);
-        const auto authority = config.port == "443" ? config.host : config.host + ":" + config.port;
+        setup_stage_ = "WebSocket handshake";
+        const auto& authority = config.port == "443" ? hostname : destination;
         ws_.read_message_max(max_frame_bytes);
         co_await ws_.async_handshake(authority, "/", net::use_awaitable);
         ws_.text(true);
         const auto request = subscribe_request(config.product);
+        setup_stage_ = "subscription write";
         co_await ws_.async_write(net::buffer(request), net::use_awaitable);
+        setup_stage_ = {};
         if (progress.monitor) progress.monitor->subscribed();
         std::cerr << "session=" << session << " subscribe-sent product=" << config.product << '\n';
 
@@ -140,6 +169,7 @@ public:
                 std::cerr << "session=" << session << " subscriptions-confirmed\n";
             }
             if (subscription.ready() && !was_ready) {
+                synchronized_ = true;
                 std::cerr << "session=" << session << " ready\n";
             }
             if (subscription.ready() && (!was_ready || control == Subscription::Control::heartbeat)) {
@@ -167,6 +197,8 @@ private:
     ws::stream<ssl::stream<tcp::socket>> ws_;
     net::steady_timer deadline_;
     std::string timeout_reason_;
+    std::string_view setup_stage_;
+    bool synchronized_ = false;
     bool input_error_ = false;
 };
 
@@ -185,6 +217,10 @@ void run_feed(const FeedConfig& config, const FeedSink& sink, RecordingWriter* r
         if (connection) connection->cancel();
     };
     net::signal_set signals(io, SIGINT, SIGTERM);
+#ifdef SIGBREAK
+    // Windows can direct Ctrl+Break to the recorder's process group.
+    signals.add(SIGBREAK);
+#endif
     signals.async_wait([&](error_code ec, int) {
         if (!ec) stop();
     });
@@ -194,6 +230,7 @@ void run_feed(const FeedConfig& config, const FeedSink& sink, RecordingWriter* r
 
     const auto supervise = [&]() -> net::awaitable<void> {
         auto delay = 1s;
+        std::uint64_t failed_attempts = 0;
         std::optional<std::string> fatal_reason;
         for (std::uint64_t id = 1; !stopping && !progress.finished(); ++id) {
             if (monitor) monitor->begin_session(id, true);
@@ -214,12 +251,22 @@ void run_feed(const FeedConfig& config, const FeedSink& sink, RecordingWriter* r
                 reason = ex.what();
             }
             if (!connection->timeout_reason().empty()) reason = connection->timeout_reason();
+            if (!connection->setup_stage().empty()) {
+                reason = std::string(connection->setup_stage()) + ": " + reason;
+            }
             const long tls_status = connection->certificate_status();
             if (tls_status != X509_V_OK) {
                 reason = std::string("TLS certificate verification failed: ") + X509_verify_cert_error_string(tls_status);
                 fatal = true;
             }
             if (stopping) reason = "interrupted";
+            if (connection->synchronized()) {
+                failed_attempts = 0;
+            } else if (!stopping && !fatal && config.max_connect_attempts &&
+                       ++failed_attempts >= config.max_connect_attempts) {
+                reason = "connection attempts exhausted (" + std::to_string(failed_attempts) + "): " + reason;
+                fatal = true;
+            }
             connection->cancel();
             if (recorder && !progress.output_failure) {
                 try {

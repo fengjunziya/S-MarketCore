@@ -28,12 +28,25 @@ $sample = '.\tests\data\monitor-reconnect.jsonl'
 
 样本里有两次连接。第一次故意放进了一条损坏的消息，所以会看到 `invalid exchange JSON`。第二次连接用新快照重建盘口。最后一批更新后，买一是 105.00，卖一是 105.01，两边各挂 4 BTC，因而价差为 0.01，中间价为 105.005，不平衡度为 0。再往下一行就是连接结束，状态变成 `stale`，三个指标都变成 `null`。[查看样本](tests/data/monitor-reconnect.jsonl)
 
+## 网页工作台
+
+构建好 Release 程序后，在仓库根目录运行 `python -B web/serve.py`，浏览器打开 [本机行情工作台](http://127.0.0.1:8871/)。页面第一次打开会读入仓库附带的 Coinbase BTC-USD 真实录制。点击走势图或拖动时间轴，右侧订单簿会跟着切换到当时的报价。回放结束后默认选中最后一份有效切片，也可以拖到末尾查看过期状态。
+
+在「运行配置」里可以换录制、导入自己的 MarketCore JSONL，或连接 Coinbase 订阅 BTC-USD、ETH-USD。实时会话用 `marketcore-feed --monitor --record` 驱动。完整录制会出现在录制列表，当前会话的监控输出可通过「导出日志」下载。
+
+实时订阅默认跟随系统网络设置。「网络连接」里可以选择直连，或指定一个无需密码的 HTTP 代理。代理建立隧道后，MarketCore 仍验证 Coinbase 的证书。连续三次都没有等到订阅回执和初始快照，工作台就结束本次订阅，并显示失败阶段。收到有效快照且确认订阅后，失败次数清零。网络恢复后，点「重新订阅」即可。
+
+直接运行命令行时，默认直连并持续重试。`--max-connect-attempts 3` 可以限制连续失败次数，`--proxy HOST PORT` 可以指定 HTTP 代理。
+
+页面保留最近 6,000 条监控事件，导出日志包含整场记录。工作台只监听本机。可用 `--port` 更换端口，`--engine` 指定可执行文件。导入的文件与会话记录保存在 `build/workbench/`。[网页与引擎入口](web/serve.py)
+
 ## 源码结构
 
 从 `src/main.cpp` 可以跟到两条输入路径。实时模式由 `feed.cpp` 收 WebSocket 消息，回放模式由 `recording.cpp` 读文件。两条路径都把原始消息交给 Coinbase 解析器，随后共用订单簿和指标计算。其他 C++ 程序也可以通过 `run_feed(config, sink)` 接收行情和会话结束通知。[C++ 回调接口](src/feed.hpp)
 
 | 位置 | 负责什么 |
 | --- | --- |
+| [web/](web/) | 网页行情工作台。`serve.py` 启动行情进程，`app.js` 把同一时刻的曲线、指标和盘口连起来。 |
 | [src/main.cpp](src/main.cpp) | 解析命令行，把输入接到盘口、指标或监控输出。 |
 | [src/feed.cpp](src/feed.cpp) · [src/coinbase.cpp](src/coinbase.cpp) | 前者用 Boost.Asio、Beast 和 OpenSSL 建立连接、处理超时与重连。后者订阅 `level2_batch` 和心跳，等订阅回执和本次连接的快照都到齐，再交付行情。 |
 | [src/depth.cpp](src/depth.cpp) | 按交易对的价格和数量步长，把十进制字符串转成整数。BTC-USD 的一个价格单位为 0.01 美元。 |

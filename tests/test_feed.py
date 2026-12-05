@@ -4,6 +4,8 @@ import ipaddress
 import json
 import os
 import pathlib
+import select
+import socket
 import ssl
 import subprocess
 import sys
@@ -13,6 +15,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -57,7 +60,8 @@ def create_test_certificate(directory):
             .public_key(key.public_key()).serial_number(x509.random_serial_number())
             .not_valid_before(now - timedelta(minutes=10)).not_valid_after(now + timedelta(days=1))
             .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                                                       x509.DNSName("feed.marketcore.test")]),
                            critical=False)
             .sign(key, hashes.SHA256()))
     ca = directory / "test.pem"
@@ -77,7 +81,7 @@ class FeedTest(unittest.TestCase):
         directory.mkdir(parents=True, exist_ok=True)
         cls.tls, cls.ca = create_test_certificate(directory)
 
-    def exchange(self, scenario, *args, timeout=15, host="127.0.0.1"):
+    def exchange(self, scenario, *args, timeout=15, host="127.0.0.1", proxy=None):
         attempts = []
         errors = []
 
@@ -94,12 +98,17 @@ class FeedTest(unittest.TestCase):
                 errors.append(exc)
 
         with serve(handle, "127.0.0.1", 0, ssl=self.tls, compression=None, close_timeout=1) as server:
+            port = str(server.socket.getsockname()[1])
+            proxy_args = []
+            if proxy is not None:
+                proxy.upstream = server.socket.getsockname()
+                proxy.authority = host + ":" + port
+                proxy_args = ["--proxy", "127.0.0.1", str(proxy.server_port)]
             runner = threading.Thread(target=server.serve_forever)
             runner.start()
             try:
                 result = subprocess.run(
-                    [EXE, "--host", host, "--port", str(server.socket.getsockname()[1]),
-                     "--ca-file", str(self.ca), *args],
+                    [EXE, "--host", host, "--port", port, "--ca-file", str(self.ca), *proxy_args, *args],
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
             except subprocess.TimeoutExpired as exc:
                 self.fail(f"client exceeded {timeout}s\n{(exc.stderr or b'').decode(errors='replace')}")
@@ -109,6 +118,84 @@ class FeedTest(unittest.TestCase):
         if errors:
             raise errors[0]
         return result, len(attempts)
+
+    def test_connect_attempt_limit_finishes_the_recording(self):
+        def disconnect(ws, _):
+            ws.close(1012, "exchange restarting")
+
+        with tempfile.TemporaryDirectory(dir=self.ca.parent) as directory:
+            capture = pathlib.Path(directory) / "failed.jsonl"
+            result, attempts = self.exchange(disconnect, "--monitor", "--max-connect-attempts", "3",
+                                             "--record", str(capture))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(attempts, 3)
+            self.assertIn("connection attempts exhausted (3)", result.stderr)
+            self.assertEqual(json.loads(result.stdout.splitlines()[-1])["recording_state"], "complete")
+            replayed = replay(capture, "--monitor")
+            self.assertEqual(replayed.returncode, 0, replayed.stderr)
+            self.assertEqual(json.loads(replayed.stdout.splitlines()[-1])["recording_state"], "verified")
+
+    def test_synchronized_snapshot_resets_attempt_limit(self):
+        def scenario(ws, n):
+            if n in (2, 4):
+                ws.send(confirmation())
+                ws.send(snapshot(100))
+            if n == 4:
+                ws.send(update(100))
+            else:
+                ws.close(1012, "exchange restarting")
+
+        result, attempts = self.exchange(scenario, "--updates", "1", "--max-connect-attempts", "2", timeout=22)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(attempts, 4)
+
+    def test_public_subscription_through_http_connect(self):
+        tunnels = []
+
+        class LocalTunnel(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_CONNECT(self):
+                if self.path != self.server.authority or self.headers.get("Host") != self.server.authority:
+                    self.send_error(400)
+                    return
+                tunnels.append(self.path)
+                # This proxy only forwards to the test's own loopback TLS server.
+                with socket.create_connection(self.server.upstream, timeout=4) as upstream:
+                    self.send_response_only(200)
+                    self.end_headers()
+                    sockets = (self.connection, upstream)
+                    while True:
+                        readable, _, _ = select.select(sockets, [], [], 6)
+                        if not readable:
+                            return
+                        for source in readable:
+                            payload = source.recv(65536)
+                            if not payload:
+                                return
+                            peer = upstream if source is self.connection else self.connection
+                            peer.sendall(payload)
+
+        def scenario(ws, _):
+            ws.send(confirmation())
+            ws.send(snapshot(100))
+            ws.send(update(100))
+
+        with HTTPServer(("127.0.0.1", 0), LocalTunnel) as proxy:
+            runner = threading.Thread(target=proxy.serve_forever)
+            runner.start()
+            try:
+                result, attempts = self.exchange(scenario, "--raw", "--updates", "1",
+                                                 "--max-connect-attempts", "1", host="feed.marketcore.test",
+                                                 proxy=proxy)
+            finally:
+                proxy.shutdown()
+                runner.join()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(attempts, 1)
+        self.assertEqual(tunnels, [proxy.authority])
+        self.assertEqual([json.loads(row)["type"] for row in result.stdout.splitlines()], ["snapshot", "l2update"])
 
     def test_fragmented_snapshot_and_fresh_snapshot_on_reconnect(self):
         first = snapshot(60000, levels=5000)

@@ -53,8 +53,11 @@ int main(int argc, char** argv) {
                 std::cout << "marketcore-feed [--product BTC-USD] [--updates N] [--raw | --normalized | --book | --features | --monitor]\n"
                              "                [--increments PRICE_STEP QUANTITY_STEP]\n"
                              "                [--host HOST] [--port PORT] [--ca-file PEM] [--record NEW_FILE]\n"
+                             "                [--proxy HOST PORT] [--max-connect-attempts N]\n"
                              "marketcore-feed --replay FILE [--pace fast|realtime] [--raw | --normalized | --book | --features | --monitor]\n"
                              "Defaults to a continuous verified WSS connection. Ctrl+C stops it.\n"
+                             "--proxy connects via an HTTP CONNECT proxy and verifies the exchange TLS certificate.\n"
+                             "--max-connect-attempts stops after N consecutive sessions without an initial book.\n"
                              "--raw writes original exchange JSON. --normalized writes typed depth as JSON.\n"
                              "--book writes the top ten bids and asks per batch and a stale record on session end.\n"
                              "--features writes the spread, mid-price and best-level size imbalance per batch.\n"
@@ -69,6 +72,18 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("choose one of --raw, --normalized, --book, --features and --monitor");
                 }
                 mode = *requested;
+                continue;
+            }
+            if (option == "--proxy") {
+                if (argc - i <= 2) throw std::invalid_argument("--proxy expects HOST PORT");
+                const std::string host = argv[++i];
+                const std::string port = argv[++i];
+                if (host.empty() || host.find_first_of(" \t\r\n/@?#") != std::string::npos ||
+                    positive_number(port, option) > 65535) {
+                    throw std::invalid_argument("--proxy expects a host name and a port between 1 and 65535");
+                }
+                config.proxy = marketcore::HttpProxy{host, port};
+                live_options = true;
                 continue;
             }
             if (option == "--increments") {
@@ -99,6 +114,7 @@ int main(int argc, char** argv) {
             live_options = true;
             if (option == "--product") config.product = value;
             else if (option == "--updates") config.update_limit = positive_number(value, option);
+            else if (option == "--max-connect-attempts") config.max_connect_attempts = positive_number(value, option);
             else if (option == "--host") config.host = value;
             else if (option == "--port" && positive_number(value, option) <= 65535) config.port = value;
             else if (option == "--ca-file") config.ca_file = value;

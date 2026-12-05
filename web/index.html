@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#101519" />
+    <title>MarketCore · 行情工作台</title>
+    <link rel="icon" href="/brand.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/workbench.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body data-app="market">
+    <a class="skip" href="#main">跳到工作区</a>
+    <div class="shell">
+      <aside class="sidebar" id="sidebar" aria-label="工作台导航">
+        <div class="brand">
+          <img src="/brand.svg" alt="" width="34" height="34" />
+          <div><strong>MarketCore</strong><small>行情工作台</small></div>
+        </div>
+        <div class="navzone">
+          <div class="group-label">工作区</div>
+          <nav id="navigation"></nav>
+          <div class="group-label second">数据源</div>
+          <button class="nav-item" data-setup="replay" aria-label="录制回放" title="录制回放">
+            <i data-icon="archive"></i><span class="nav-label">录制回放</span>
+          </button>
+          <button class="nav-item" data-setup="live" aria-label="实时订阅" title="实时订阅">
+            <i data-icon="radio"></i><span class="nav-label">实时订阅</span>
+          </button>
+        </div>
+        <div class="engine">
+          <span class="engine-icon"><i data-icon="terminal"></i></span>
+          <div><b>本机引擎</b><small id="engine-name">正在连接</small></div>
+          <span class="dot" id="engine-dot"></span>
+        </div>
+      </aside>
+      <button class="scrim" id="nav-back" aria-label="关闭导航" hidden></button>
+      <div class="workspace">
+        <header class="topbar">
+          <div class="crumb">
+            <button
+              class="icon-btn mobile-menu"
+              id="nav-toggle"
+              aria-label="打开导航"
+              aria-controls="sidebar"
+              aria-expanded="false"
+            >
+              <i data-icon="menu"></i></button
+            ><i data-icon="columns" class="desktop-icon"></i><span>工作台</span><span class="slash">/</span
+            ><b id="crumb-current">行情总览</b>
+          </div>
+          <div class="top-actions">
+            <span id="session-status" role="status" class="status"
+              ><span class="dot"></span><span>正在读取</span></span
+            ><span class="divider"></span
+            ><button id="export" class="quiet" aria-label="导出日志" title="导出日志" disabled>
+              <i data-icon="download"></i><span>导出日志</span>
+            </button>
+          </div>
+        </header>
+        <main id="main">
+          <div class="page-head">
+            <div class="instrument">
+              <span class="instrument-mark coin" aria-hidden="true">₿</span>
+              <div>
+                <div class="headline">
+                  <h1 id="heading">BTC / USD</h1>
+                  <span class="market-badge">现货</span>
+                </div>
+                <div id="subtitle" class="subline">Coinbase Exchange</div>
+              </div>
+            </div>
+            <div class="head-actions">
+              <button class="button subtle" id="configure" aria-label="运行配置">
+                <i data-icon="sliders"></i><span>运行配置</span></button
+              ><button class="button primary" id="run" disabled>
+                <i data-icon="play"></i><span>重新回放</span>
+              </button>
+            </div>
+          </div>
+          <div id="alert" class="alert" role="alert" hidden></div>
+          <section id="metrics" class="metrics" aria-label="行情指标"></section>
+          <p id="history-note" class="history-note" hidden></p>
+          <div id="content"></div>
+        </main>
+      </div>
+    </div>
+    <dialog id="config-dialog" aria-labelledby="dialog-title">
+      <form id="config-form">
+        <div class="dialog-head">
+          <div>
+            <small>MarketCore</small>
+            <h2 id="dialog-title">运行配置</h2>
+          </div>
+          <button class="icon-btn" type="button" data-close aria-label="关闭配置">
+            <i data-icon="x"></i>
+          </button>
+        </div>
+        <div class="dialog-body">
+          <div class="mode-tabs" role="group" aria-label="数据模式">
+            <button type="button" data-mode="replay"><i data-icon="archive"></i>录制回放</button
+            ><button type="button" data-mode="live"><i data-icon="radio"></i>实时行情</button>
+          </div>
+          <div class="form-block" id="source-block">
+            <div class="field-label">
+              <label for="source">行情录制</label
+              ><label class="upload" for="upload-file"
+                ><i data-icon="upload"></i><span id="upload-label">导入 JSONL</span></label
+              >
+            </div>
+            <select id="source" name="source"></select
+            ><input id="upload-file" class="file-input" type="file" accept=".jsonl" />
+          </div>
+          <div id="config-fields"></div>
+          <div id="form-error" role="alert" class="form-error" hidden></div>
+        </div>
+        <div class="dialog-foot">
+          <button type="button" class="button subtle" data-close>取消</button
+          ><button type="submit" class="button primary" id="form-run">
+            <i data-icon="play"></i><span>运行</span>
+          </button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>
